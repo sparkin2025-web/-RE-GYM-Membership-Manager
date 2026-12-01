@@ -29,6 +29,9 @@
     // Permanent Google Apps Script Web App URL
     const GOOGLE_SHEET_API_URL = "https://script.google.com/macros/s/AKfycbyzU7qUKSin9ADsP3uaOaC5ZE1MzT4hugMEUmtQH_TdgjO4pr9YgF9gyzgqHfJGkROtLg/exec";
 
+    // Reception / Owner 4-Digit Security PIN (Change here if needed)
+    const APP_PIN = "Kamal";
+
     const PLAN_MONTHS = { "1M": 1, "3M": 3, "6M": 6, "1Y": 12 };
     const PLAN_LABELS = { "1M": "1 Month", "3M": "3 Months", "6M": "6 Months", "1Y": "1 Year" };
     const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -40,9 +43,12 @@
 
     function parseISO(iso) {
       if (!iso) return null;
-      const parts = String(iso).split("-");
+      const clean = String(iso).trim().slice(0, 10);
+      const parts = clean.split("-");
       if (parts.length !== 3) return null;
-      return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+      const y = Number(parts[0]), m = Number(parts[1]), d = Number(parts[2]);
+      if (!y || !m || !d) return null;
+      return new Date(y, m - 1, d);
     }
 
     function formatDisplayDate(iso) {
@@ -81,20 +87,41 @@
       return { status: "ACTIVE", diffDays };
     }
 
+    // Strict Timezone-Safe Date Parser (Fixes -1 Day UTC Shift & Mixed Sheet Formats)
     function parseFlexibleDate(val) {
-      if (!val) return getTodayISO();
+      if (!val && val !== 0) return getTodayISO();
+
+      // Excel Serial Date Number
       if (typeof val === "number") {
         const utcDays = Math.floor(val - 25569);
         const d = new Date(utcDays * 86400 * 1000);
         return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
       }
+
       const str = String(val).trim();
-      if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+      if (!str) return getTodayISO();
+
+      // ISO Timestamp with Timezone (e.g. "2026-10-13T18:30:00.000Z" -> Local IST Date "2026-10-14")
+      if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+        const d = new Date(str);
+        if (!isNaN(d.getTime())) {
+          return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        }
+      }
+
+      // Plain YYYY-MM-DD (e.g. "2027-01-14")
+      if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+        return str;
+      }
+
+      // DD-MM-YYYY or DD/MM/YYYY (e.g. "01-11-2026")
       const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
       if (dmy) {
         const yr = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
         return `${yr}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
       }
+
+      // DD-MMM-YY or DD-MMM-YYYY (e.g. "14-Oct-26" or "14-Oct-2026")
       const dMonY = str.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})[-/\s](\d{2,4})$/);
       if (dMonY) {
         const idx = MONTHS_SHORT.findIndex(m => m.toLowerCase() === dMonY[2].slice(0, 3).toLowerCase());
@@ -103,6 +130,7 @@
           return `${yr}-${String(idx + 1).padStart(2, "0")}-${dMonY[1].padStart(2, "0")}`;
         }
       }
+
       const parsed = new Date(str);
       if (!isNaN(parsed.getTime())) {
         return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
@@ -111,6 +139,10 @@
     }
 
     function App() {
+      const [unlocked, setUnlocked] = useState(() => localStorage.getItem("regym_pin_ok") === APP_PIN);
+      const [pinInput, setPinInput] = useState("");
+      const [pinError, setPinError] = useState(false);
+
       const [activeTab, setActiveTab] = useState("dashboard");
       const [members, setMembers] = useState(() => {
         try { return JSON.parse(localStorage.getItem("regym_members") || "[]"); } catch { return []; }
@@ -118,7 +150,8 @@
       const [renewals, setRenewals] = useState(() => {
         try { return JSON.parse(localStorage.getItem("regym_renewals") || "[]"); } catch { return []; }
       });
-      const [syncState, setSyncState] = useState("syncing"); // syncing | live | error
+      const [syncState, setSyncState] = useState("syncing");
+      const [isSaving, setIsSaving] = useState(false);
       const [toast, setToast] = useState(null);
 
       // Gate Search State
@@ -133,7 +166,7 @@
       // Renewal State
       const [renewSearchId, setRenewSearchId] = useState("");
       const [renewTarget, setRenewTarget] = useState(null);
-      const [renewPlan, setRenewPlan] = useState("3M");
+      const [renewPlan, setRenewPlan] = useState("1M");
       const [renewStartDate, setRenewStartDate] = useState(getTodayISO());
 
       // Directory Filters
@@ -151,20 +184,33 @@
         setTimeout(() => setToast(null), 3500);
       };
 
+      const handleUnlock = (e) => {
+        e.preventDefault();
+        if (pinInput.trim() === APP_PIN) {
+          localStorage.setItem("regym_pin_ok", APP_PIN);
+          setUnlocked(true);
+          setPinError(false);
+        } else {
+          setPinError(true);
+          setPinInput("");
+        }
+      };
+
       // Fetch live data from Google Sheet
       const pullFromGoogleSheet = async (silent = false) => {
         setSyncState("syncing");
         try {
-          const res = await fetch(GOOGLE_SHEET_API_URL);
+          const res = await fetch(`${GOOGLE_SHEET_API_URL}?t=${Date.now()}`);
           const data = await res.json();
           if (data.status === "success" && Array.isArray(data.members)) {
             const parsedMembers = data.members.slice(1)
-              .filter(r => r[0] && String(r[0]).trim() !== "")
+              .filter(r => r[0] !== undefined && String(r[0]).trim() !== "")
               .map(r => {
                 const plan = ["1M", "3M", "6M", "1Y"].includes(String(r[2]).trim().toUpperCase())
                   ? String(r[2]).trim().toUpperCase() : "1M";
                 const rDate = parseFlexibleDate(r[3]);
-                const vDate = r[4] ? parseFlexibleDate(r[4]) : addCalendarMonths(rDate, plan);
+                const vDate = (r[4] && String(r[4]).trim() !== "") ? parseFlexibleDate(r[4]) : addCalendarMonths(rDate, plan);
+                const cDate = (r[6] && String(r[6]).trim() !== "") ? parseFlexibleDate(r[6]) : "";
                 return {
                   memberId: String(r[0]).trim(),
                   name: String(r[1] || "").trim(),
@@ -172,13 +218,13 @@
                   renewalDate: rDate,
                   validDate: vDate,
                   mobile: String(r[5] || "").trim(),
-                  createdAt: rDate
+                  createdAt: cDate
                 };
               });
 
             const parsedRenewals = Array.isArray(data.renewals)
               ? data.renewals.slice(1).filter(r => r[1]).map((r, i) => ({
-                  id: r[0] || `REN-${i}`,
+                  id: String(r[0] || `REN-${i}`),
                   memberId: String(r[1]).trim(),
                   memberName: String(r[2] || "").trim(),
                   plan: String(r[3] || "1M").trim(),
@@ -203,7 +249,7 @@
         }
       };
 
-      // Push updates silently to Google Sheet
+      // Push normalized DD-MMM-YYYY dates to Google Sheet
       const pushToGoogleSheet = async (updatedMembers, updatedRenewals) => {
         localStorage.setItem("regym_members", JSON.stringify(updatedMembers));
         localStorage.setItem("regym_renewals", JSON.stringify(updatedRenewals));
@@ -215,8 +261,17 @@
             headers: { "Content-Type": "text/plain" },
             body: JSON.stringify({
               action: "sync_all",
-              members: updatedMembers,
-              renewals: updatedRenewals
+              members: updatedMembers.map(m => ({
+                ...m,
+                renewalDate: formatDisplayDate(m.renewalDate),
+                validDate: formatDisplayDate(m.validDate),
+                createdAt: m.createdAt ? formatDisplayDate(m.createdAt) : ""
+              })),
+              renewals: updatedRenewals.map(r => ({
+                ...r,
+                startDate: formatDisplayDate(r.startDate),
+                expiryDate: formatDisplayDate(r.expiryDate)
+              }))
             })
           });
           setSyncState("live");
@@ -226,8 +281,36 @@
       };
 
       useEffect(() => {
-        pullFromGoogleSheet(true);
-      }, []);
+        if (unlocked) pullFromGoogleSheet(true);
+      }, [unlocked]);
+
+      // PIN Lock Screen
+      if (!unlocked) {
+        return (
+          <div className="min-h-screen bg-zinc-950 flex items-center justify-center p-4">
+            <form onSubmit={handleUnlock} className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 w-full max-w-xs text-center space-y-4 shadow-2xl">
+              <div className="w-12 h-12 rounded-2xl bg-lime-400 text-zinc-950 font-black flex items-center justify-center text-xl mx-auto">RE</div>
+              <div>
+                <h1 className="font-black text-xl text-white">RE GYM LOCK</h1>
+                <p className="text-xs text-zinc-400 mt-1">Enter 4-Digit Staff / Owner PIN</p>
+              </div>
+              <input
+              type="password"
+              maxLength={12}
+              value={pinInput}
+              onChange={e => setPinInput(e.target.value)}
+              placeholder="Enter Password"
+              autoFocus
+              className="w-full bg-zinc-950 border-2 border-zinc-700 focus:border-lime-400 rounded-xl px-4 py-3 text-center                                                             text-2xl font-black tracking-widest outline-none"
+/>
+              {pinError && <p className="text-xs text-red-400 font-semibold">Incorrect PIN. Try again.</p>}
+              <button type="submit" className="w-full py-3 rounded-xl bg-lime-400 text-zinc-950 font-black text-sm">
+                Unlock App
+              </button>
+            </form>
+          </div>
+        );
+      }
 
       // Computed Stats
       const enrichedMembers = useMemo(() => {
@@ -258,13 +341,14 @@
         return enrichedMembers.filter(m =>
           m.memberId.toLowerCase().includes(q) ||
           m.name.toLowerCase().includes(q) ||
-          m.mobile.includes(q)
+          (m.mobile && m.mobile.includes(q))
         ).slice(0, 6);
       }, [gateQuery, enrichedMembers]);
 
       // Add New Member
       const handleAddMember = async (e) => {
         e.preventDefault();
+        if (isSaving) return;
         const idClean = newForm.memberId.trim();
         if (!idClean || !newForm.name.trim()) {
           showToast("Member ID and Name are required", "error");
@@ -274,40 +358,46 @@
           showToast(`Member ID ${idClean} already exists!`, "error");
           return;
         }
-        const validDate = addCalendarMonths(newForm.renewalDate, newForm.plan);
-        const created = {
-          memberId: idClean,
-          name: newForm.name.trim(),
-          mobile: newForm.mobile.trim(),
-          plan: newForm.plan,
-          renewalDate: newForm.renewalDate,
-          validDate,
-          createdAt: getTodayISO()
-        };
-        const initialRenewal = {
-          id: `REN-${Date.now()}`,
-          memberId: idClean,
-          memberName: created.name,
-          plan: created.plan,
-          startDate: created.renewalDate,
-          expiryDate: validDate,
-          timestamp: new Date().toISOString()
-        };
-        const nextMembers = [created, ...members];
-        const nextRenewals = [initialRenewal, ...renewals];
-        setMembers(nextMembers);
-        setRenewals(nextRenewals);
-        await pushToGoogleSheet(nextMembers, nextRenewals);
-        setNewForm({ memberId: "", name: "", mobile: "", plan: "1M", renewalDate: getTodayISO() });
-        showToast(`Member ${created.name} (#${idClean}) saved!`);
+        setIsSaving(true);
+        try {
+          const validDate = addCalendarMonths(newForm.renewalDate, newForm.plan);
+          const created = {
+            memberId: idClean,
+            name: newForm.name.trim(),
+            mobile: newForm.mobile.replace(/\s+/g, ""),
+            plan: newForm.plan,
+            renewalDate: newForm.renewalDate,
+            validDate,
+            createdAt: getTodayISO()
+          };
+          const initialRenewal = {
+            id: `REN-${Date.now()}`,
+            memberId: idClean,
+            memberName: created.name,
+            plan: created.plan,
+            startDate: created.renewalDate,
+            expiryDate: validDate,
+            timestamp: new Date().toISOString()
+          };
+          const nextMembers = [created, ...members];
+          const nextRenewals = [initialRenewal, ...renewals];
+          setMembers(nextMembers);
+          setRenewals(nextRenewals);
+          await pushToGoogleSheet(nextMembers, nextRenewals);
+          setNewForm({ memberId: "", name: "", mobile: "", plan: "1M", renewalDate: getTodayISO() });
+          showToast(`Member ${created.name} (#${idClean}) saved!`);
+        } finally {
+          setIsSaving(false);
+        }
       };
 
-      // Lookup Member for Renewal
+      // Lookup Member for Renewal (Auto-selects member's existing plan)
       const handleRenewLookup = (idVal) => {
         setRenewSearchId(idVal);
         const found = enrichedMembers.find(m => m.memberId.toLowerCase() === idVal.trim().toLowerCase());
         setRenewTarget(found || null);
         if (found) {
+          setRenewPlan(found.plan || "1M");
           const suggestedStart = found.status === "EXPIRED" ? getTodayISO() : addOneDay(found.validDate);
           setRenewStartDate(suggestedStart);
         }
@@ -315,64 +405,84 @@
 
       const handleConfirmRenewal = async (e) => {
         e.preventDefault();
-        if (!renewTarget) return;
-        const newExpiry = addCalendarMonths(renewStartDate, renewPlan);
-        const nextMembers = members.map(m =>
-          m.memberId === renewTarget.memberId
-            ? { ...m, plan: renewPlan, renewalDate: renewStartDate, validDate: newExpiry }
-            : m
-        );
-        const renewalRecord = {
-          id: `REN-${Date.now()}`,
-          memberId: renewTarget.memberId,
-          memberName: renewTarget.name,
-          plan: renewPlan,
-          startDate: renewStartDate,
-          expiryDate: newExpiry,
-          timestamp: new Date().toISOString()
-        };
-        const nextRenewals = [renewalRecord, ...renewals];
-        setMembers(nextMembers);
-        setRenewals(nextRenewals);
-        await pushToGoogleSheet(nextMembers, nextRenewals);
-        showToast(`Renewed ${renewTarget.name} until ${formatDisplayDate(newExpiry)}`);
-        setRenewSearchId("");
-        setRenewTarget(null);
+        if (!renewTarget || isSaving) return;
+        setIsSaving(true);
+        try {
+          const newExpiry = addCalendarMonths(renewStartDate, renewPlan);
+          const nextMembers = members.map(m =>
+            m.memberId === renewTarget.memberId
+              ? { ...m, plan: renewPlan, renewalDate: renewStartDate, validDate: newExpiry }
+              : m
+          );
+          const renewalRecord = {
+            id: `REN-${Date.now()}`,
+            memberId: renewTarget.memberId,
+            memberName: renewTarget.name,
+            plan: renewPlan,
+            startDate: renewStartDate,
+            expiryDate: newExpiry,
+            timestamp: new Date().toISOString()
+          };
+          const nextRenewals = [renewalRecord, ...renewals];
+          setMembers(nextMembers);
+          setRenewals(nextRenewals);
+          await pushToGoogleSheet(nextMembers, nextRenewals);
+          showToast(`Renewed ${renewTarget.name} until ${formatDisplayDate(newExpiry)}`);
+          setRenewSearchId("");
+          setRenewTarget(null);
+        } finally {
+          setIsSaving(false);
+        }
       };
 
       // Delete Member
       const handleDeleteMember = async (memberId) => {
+        if (isSaving) return;
         if (!window.confirm(`Delete Member ID #${memberId}?`)) return;
-        const nextMembers = members.filter(m => m.memberId !== memberId);
-        setMembers(nextMembers);
-        await pushToGoogleSheet(nextMembers, renewals);
-        showToast(`Deleted Member #${memberId}`);
+        setIsSaving(true);
+        try {
+          const nextMembers = members.filter(m => m.memberId !== memberId);
+          setMembers(nextMembers);
+          await pushToGoogleSheet(nextMembers, renewals);
+          showToast(`Deleted Member #${memberId}`);
+        } finally {
+          setIsSaving(false);
+        }
       };
 
-      // Save Edit
+      // Save Edit (Allows Manual Valid Date Override)
       const handleSaveEdit = async (e) => {
         e.preventDefault();
-        if (!editMember) return;
-        const recalculatedValid = addCalendarMonths(editMember.renewalDate, editMember.plan);
-        const nextMembers = members.map(m =>
-          m.memberId === editMember.memberId
-            ? { ...editMember, validDate: recalculatedValid }
-            : m
-        );
-        setMembers(nextMembers);
-        await pushToGoogleSheet(nextMembers, renewals);
-        setEditMember(null);
-        showToast("Member details updated!");
+        if (!editMember || isSaving) return;
+        setIsSaving(true);
+        try {
+          const nextMembers = members.map(m =>
+            m.memberId === editMember.memberId
+              ? {
+                  ...editMember,
+                  name: editMember.name.trim(),
+                  mobile: (editMember.mobile || "").replace(/\s+/g, "")
+                }
+              : m
+          );
+          setMembers(nextMembers);
+          await pushToGoogleSheet(nextMembers, renewals);
+          setEditMember(null);
+          showToast("Member details updated!");
+        } finally {
+          setIsSaving(false);
+        }
       };
 
-      // Excel Import
+      // Excel Import (Modern ArrayBuffer reader)
       const handleExcelUpload = (e) => {
         const file = e.target.files[0];
         if (!file) return;
         const reader = new FileReader();
         reader.onload = async (evt) => {
           try {
-            const wb = XLSX.read(evt.target.result, { type: "binary" });
+            const data = new Uint8Array(evt.target.result);
+            const wb = XLSX.read(data, { type: "array" });
             const ws = wb.Sheets[wb.SheetNames[0]];
             const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
             let added = 0, updated = 0, skipped = 0, errors = [];
@@ -388,6 +498,7 @@
               const rawName = String(findCol(["membername", "name"])).trim();
               const rawPlan = String(findCol(["membershipplan", "plan"])).trim().toUpperCase();
               const rawRenewal = findCol(["renewaldate", "startdate", "renewal"]);
+              const rawValid = findCol(["validdate", "expirydate", "valid"]);
               const rawMobile = String(findCol(["mobilenumber", "mobile", "phone"])).trim();
 
               if (!rawId || !rawName) {
@@ -396,7 +507,7 @@
               }
               const plan = ["1M", "3M", "6M", "1Y"].includes(rawPlan) ? rawPlan : "1M";
               const rDate = parseFlexibleDate(rawRenewal);
-              const vDate = addCalendarMonths(rDate, plan);
+              const vDate = rawValid ? parseFlexibleDate(rawValid) : addCalendarMonths(rDate, plan);
               const exists = map.has(rawId.toLowerCase());
 
               if (exists && importMode === "skip") {
@@ -424,7 +535,7 @@
             showToast("Failed to read Excel file", "error");
           }
         };
-        reader.readAsBinaryString(file);
+        reader.readAsArrayBuffer(file);
         e.target.value = "";
       };
 
@@ -436,7 +547,7 @@
           "Membership Plan": m.plan,
           "Renewal Date": formatDisplayDate(m.renewalDate),
           "Membership Valid Date": formatDisplayDate(m.validDate),
-          "Mobile Number": m.mobile,
+          "Mobile Number": m.mobile || "",
           "Status": m.status === "EXPIRING_SOON" ? "EXPIRING SOON" : m.status
         }));
         const ws = XLSX.utils.json_to_sheet(exportRows);
@@ -454,7 +565,7 @@
             return (
               m.memberId.toLowerCase().includes(q) ||
               m.name.toLowerCase().includes(q) ||
-              m.mobile.includes(q)
+              (m.mobile && m.mobile.includes(q))
             );
           }
           return true;
@@ -521,14 +632,23 @@
             <div className="hidden md:block text-sm text-zinc-400 font-medium">
               Today: <span className="text-white font-bold">{formatDisplayDate(getTodayISO())}</span>
             </div>
-            <button
-              onClick={() => pullFromGoogleSheet(false)}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-semibold"
-            >
-              <span className={`w-2 h-2 rounded-full ${syncState === "live" ? "bg-lime-400" : syncState === "syncing" ? "bg-amber-400 animate-pulse" : "bg-red-500"}`}></span>
-              <span>{syncState === "live" ? "Live Sync" : syncState === "syncing" ? "Syncing..." : "Offline"}</span>
-              <span className="text-zinc-400">↻</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => pullFromGoogleSheet(false)}
+                className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-semibold"
+              >
+                <span className={`w-2 h-2 rounded-full ${syncState === "live" ? "bg-lime-400" : syncState === "syncing" ? "bg-amber-400 animate-pulse" : "bg-red-500"}`}></span>
+                <span>{syncState === "live" ? "Live Sync" : syncState === "syncing" ? "Syncing..." : "Offline"}</span>
+                <span className="text-zinc-400">↻</span>
+              </button>
+              <button
+                onClick={() => { localStorage.removeItem("regym_pin_ok"); setUnlocked(false); }}
+                title="Lock App"
+                className="px-2.5 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-zinc-400 hover:text-white"
+              >
+                🔒
+              </button>
+            </div>
           </header>
 
           {/* Main Workspace */}
@@ -537,7 +657,6 @@
             {/* TAB 1: DASHBOARD & INSTANT GATE CHECK-IN */}
             {activeTab === "dashboard" && (
               <>
-                {/* Prominent Member ID Search Box */}
                 <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 md:p-6 shadow-xl">
                   <div className="flex items-center justify-between mb-2">
                     <label className="text-xs font-bold uppercase tracking-wider text-lime-400">
@@ -557,7 +676,6 @@
                     className="w-full bg-zinc-950 border-2 border-zinc-700 focus:border-lime-400 rounded-xl px-4 py-4 text-xl md:text-2xl font-bold text-white placeholder-zinc-500 outline-none transition"
                   />
 
-                  {/* Instant Verification Card */}
                   {gateQuery.trim() !== "" && (
                     <div className="mt-4 space-y-3">
                       {gateResults.length === 0 ? (
@@ -627,19 +745,23 @@
                                   <p className="font-semibold text-zinc-200">{m.mobile || "-"}</p>
                                 </div>
                               </div>
-                              {!isGreen && (
-                                <div className="mt-4 pt-3 border-t border-white/10 flex gap-2">
-                                  <button
-                                    onClick={() => {
-                                      handleRenewLookup(m.memberId);
-                                      setActiveTab("renew");
-                                    }}
-                                    className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 font-bold text-sm"
-                                  >
-                                    Renew Membership Now →
-                                  </button>
-                                </div>
-                              )}
+                              <div className="mt-4 pt-3 border-t border-white/10 flex flex-wrap gap-2">
+                                <button
+                                  onClick={() => {
+                                    handleRenewLookup(m.memberId);
+                                    setActiveTab("renew");
+                                  }}
+                                  className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 font-bold text-sm"
+                                >
+                                  Renew Membership →
+                                </button>
+                                <button
+                                  onClick={() => setSelectedMemberProfile(m)}
+                                  className="px-4 py-2 rounded-xl bg-black/40 text-white font-semibold text-sm"
+                                >
+                                  View History
+                                </button>
+                              </div>
                             </div>
                           );
                         })
@@ -758,7 +880,7 @@
                           </span>
                         </div>
                         <p className="text-xs text-zinc-400 mt-1">
-                          Plan: <strong className="text-zinc-200">{m.plan}</strong> • Valid: <strong className="text-zinc-200">{formatDisplayDate(m.validDate)}</strong> • Mobile: {m.mobile || "-"}
+                          Plan: <strong className="text-zinc-200">{m.plan}</strong> • Start: <strong className="text-zinc-200">{formatDisplayDate(m.renewalDate)}</strong> • Valid: <strong className="text-zinc-200">{formatDisplayDate(m.validDate)}</strong> • Mobile: {m.mobile || "-"}
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
@@ -769,7 +891,7 @@
                           History
                         </button>
                         <button
-                          onClick={() => setEditMember(m)}
+                          onClick={() => setEditMember({ ...m })}
                           className="px-3 py-1.5 rounded-lg bg-zinc-800 text-xs font-semibold text-amber-300"
                         >
                           Edit
@@ -818,7 +940,7 @@
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-zinc-400 font-bold mb-1">Mobile Number</label>
+                    <label className="block text-xs text-zinc-400 font-bold mb-1">Mobile Number (Optional)</label>
                     <input
                       type="tel"
                       value={newForm.mobile}
@@ -859,9 +981,10 @@
                   </div>
                   <button
                     type="submit"
-                    className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black text-base transition"
+                    disabled={isSaving}
+                    className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-zinc-950 font-black text-base transition"
                   >
-                    Save Member to Database
+                    {isSaving ? "Saving..." : "Save Member to Database"}
                   </button>
                 </form>
               </section>
@@ -925,9 +1048,10 @@
 
                     <button
                       type="submit"
-                      className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black text-base"
+                      disabled={isSaving}
+                      className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-zinc-950 font-black text-base"
                     >
-                      Confirm & Save Renewal
+                      {isSaving ? "Updating..." : "Confirm & Save Renewal"}
                     </button>
                   </form>
                 ) : (
@@ -944,7 +1068,7 @@
                 <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-4">
                   <h2 className="text-xl font-black">Excel Import & Backup</h2>
                   <p className="text-xs text-zinc-400">
-                    Upload `.xlsx` or `.xls` with columns: <strong>Member ID, Member Name, Membership Plan, Renewal Date, Mobile Number</strong>. Expiry dates calculate automatically.
+                    Upload `.xlsx` or `.xls` with columns: <strong>Member ID, Member Name, Membership Plan, Renewal Date, Mobile Number</strong>. All dates auto-format cleanly.
                   </p>
 
                   <div>
@@ -1001,45 +1125,85 @@
             )}
           </main>
 
-          {/* Edit Member Modal */}
+          {/* Edit Member Modal (With Clear Labels & Manual Expiry Edit) */}
           {editMember && (
             <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
               <form onSubmit={handleSaveEdit} className="bg-zinc-900 border border-zinc-700 rounded-2xl p-5 w-full max-w-md space-y-3">
-                <h3 className="font-black text-lg">Edit Member #{editMember.memberId}</h3>
-                <input
-                  type="text"
-                  required
-                  value={editMember.name}
-                  onChange={e => setEditMember({ ...editMember, name: e.target.value })}
-                  className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                />
-                <input
-                  type="tel"
-                  value={editMember.mobile}
-                  onChange={e => setEditMember({ ...editMember, mobile: e.target.value })}
-                  className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={editMember.plan}
-                    onChange={e => setEditMember({ ...editMember, plan: e.target.value })}
-                    className="bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                  >
-                    <option value="1M">1M</option>
-                    <option value="3M">3M</option>
-                    <option value="6M">6M</option>
-                    <option value="1Y">1Y</option>
-                  </select>
+                <h3 className="font-black text-lg text-lime-400">Edit Member #{editMember.memberId}</h3>
+                <div>
+                  <label className="block text-[11px] text-zinc-400 font-bold mb-1">Member Name</label>
                   <input
-                    type="date"
-                    value={editMember.renewalDate}
-                    onChange={e => setEditMember({ ...editMember, renewalDate: e.target.value })}
-                    className="bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
+                    type="text"
+                    required
+                    value={editMember.name}
+                    onChange={e => setEditMember({ ...editMember, name: e.target.value })}
+                    className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-semibold"
                   />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 font-bold mb-1">Mobile Number</label>
+                    <input
+                      type="tel"
+                      value={editMember.mobile}
+                      onChange={e => setEditMember({ ...editMember, mobile: e.target.value })}
+                      placeholder="Optional"
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 font-bold mb-1">Plan</label>
+                    <select
+                      value={editMember.plan}
+                      onChange={e => {
+                        const newPlan = e.target.value;
+                        setEditMember({
+                          ...editMember,
+                          plan: newPlan,
+                          validDate: addCalendarMonths(editMember.renewalDate, newPlan)
+                        });
+                      }}
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-bold"
+                    >
+                      <option value="1M">1M</option>
+                      <option value="3M">3M</option>
+                      <option value="6M">6M</option>
+                      <option value="1Y">1Y</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 font-bold mb-1">Renewal / Start Date</label>
+                    <input
+                      type="date"
+                      value={editMember.renewalDate}
+                      onChange={e => {
+                        const newStart = e.target.value;
+                        setEditMember({
+                          ...editMember,
+                          renewalDate: newStart,
+                          validDate: addCalendarMonths(newStart, editMember.plan)
+                        });
+                      }}
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 font-bold mb-1">Valid / Expiry Date</label>
+                    <input
+                      type="date"
+                      value={editMember.validDate}
+                      onChange={e => setEditMember({ ...editMember, validDate: e.target.value })}
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-bold text-lime-400"
+                    />
+                  </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-2">
                   <button type="button" onClick={() => setEditMember(null)} className="px-4 py-2 rounded-xl bg-zinc-800 text-xs font-bold">Cancel</button>
-                  <button type="submit" className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 text-xs font-black">Save Changes</button>
+                  <button type="submit" disabled={isSaving} className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 text-xs font-black">
+                    {isSaving ? "Saving..." : "Save Changes"}
+                  </button>
                 </div>
               </form>
             </div>
