@@ -1,839 +1,1099 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="theme-color" content="#09090b" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>RE GYM – Smart Membership System</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RE GYM — Membership Manager</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
   <style>
-    * { -webkit-tap-highlight-color: transparent; }
-    body { background-color: #09090b; color: #ffffff; font-family: system-ui, -apple-system, sans-serif; }
-    ::-webkit-scrollbar { width: 5px; height: 5px; }
-    ::-webkit-scrollbar-track { background: #121215; }
-    ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 9999px; }
+    body { font-family: 'Inter', sans-serif; background-color: #09090b; color: #f4f4f5; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #18181b; }
+    ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 9999px; }
   </style>
 </head>
-<body>
+<body class="min-h-screen antialiased selection:bg-lime-400 selection:text-zinc-950">
   <div id="root"></div>
 
   <script type="text/babel">
     const { useState, useEffect, useMemo, useRef } = React;
 
-    // Permanent Google Apps Script Web App URL
+    // =========================================================================
+    // CONFIGURATION (NO PASSWORD STORED HERE - VERIFIED ON GOOGLE SERVER)
+    // =========================================================================
     const GOOGLE_SHEET_API_URL = "https://script.google.com/macros/s/AKfycbyzU7qUKSin9ADsP3uaOaC5ZE1MzT4hugMEUmtQH_TdgjO4pr9YgF9gyzgqHfJGkROtLg/exec";
+    const IDLE_LOCK_MS = 10 * 60 * 1000; // 10 Minutes Auto-Lock
+    const GYM_UPI = "9500298799";
 
-    const PLAN_MONTHS = { "1M": 1, "3M": 3, "6M": 6, "1Y": 12 };
-    const PLAN_LABELS = { "1M": "1 Month", "3M": "3 Months", "6M": "6 Months", "1Y": "1 Year" };
-    const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const PLAN_CONFIG = {
+      "1M": { label: "1 Month", months: 1, badge: "bg-sky-500/15 text-sky-300 border-sky-500/30" },
+      "3M": { label: "3 Months", months: 3, badge: "bg-purple-500/15 text-purple-300 border-purple-500/30" },
+      "6M": { label: "6 Months", months: 6, badge: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
+      "1Y": { label: "1 Year", months: 12, badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" }
+    };
 
-    function getTodayISO() {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    // Strict IST Date Helpers (Zero UTC Shift)
+    function getTodayIST() {
+      const now = new Date();
+      const istStr = now.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); // YYYY-MM-DD
+      const [y, m, d] = istStr.split("-").map(Number);
+      return new Date(y, m - 1, d);
     }
 
-    function parseISO(iso) {
-      if (!iso) return null;
-      const parts = String(iso).split("-");
-      if (parts.length !== 3) return null;
-      return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+    function formatDisplayDate(dateObj) {
+      if (!dateObj || isNaN(dateObj.getTime())) return "";
+      const d = String(dateObj.getDate()).padStart(2, "0");
+      const m = MONTHS[dateObj.getMonth()];
+      const y = dateObj.getFullYear();
+      return `${d}-${m}-${y}`;
     }
 
-    function formatDisplayDate(iso) {
-      const d = parseISO(iso);
-      if (!d || isNaN(d.getTime())) return iso || "-";
-      return `${String(d.getDate()).padStart(2, "0")}-${MONTHS_SHORT[d.getMonth()]}-${d.getFullYear()}`;
+    function toInputISO(ddMmmYyyy) {
+      const p = parseAnyDate(ddMmmYyyy);
+      if (!p) return "";
+      const y = p.getFullYear();
+      const m = String(p.getMonth() + 1).padStart(2, "0");
+      const d = String(p.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
     }
 
-    function addCalendarMonths(startISO, plan) {
-      const d = parseISO(startISO);
-      if (!d || isNaN(d.getTime())) return startISO;
-      const monthsToAdd = PLAN_MONTHS[plan] || 1;
-      const targetYear = d.getFullYear();
-      const targetMonth = d.getMonth() + monthsToAdd;
-      const originalDay = d.getDate();
-      const lastDayOfTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
-      const finalDay = Math.min(originalDay, lastDayOfTargetMonth);
-      const res = new Date(targetYear, targetMonth, finalDay);
-      return `${res.getFullYear()}-${String(res.getMonth() + 1).padStart(2, "0")}-${String(res.getDate()).padStart(2, "0")}`;
+    function fromInputISO(isoStr) {
+      if (!isoStr) return "";
+      const [y, m, d] = isoStr.split("-").map(Number);
+      if (!y || !m || !d) return "";
+      return formatDisplayDate(new Date(y, m - 1, d));
     }
 
-    function addOneDay(iso) {
-      const d = parseISO(iso);
-      if (!d) return getTodayISO();
-      d.setDate(d.getDate() + 1);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    }
-
-    function getMemberStatus(validDateISO, expiringSoonDays = 7) {
-      const today = parseISO(getTodayISO());
-      const valid = parseISO(validDateISO);
-      if (!today || !valid) return { status: "EXPIRED", diffDays: 0 };
-      const diffDays = Math.round((valid.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-      if (diffDays < 0) return { status: "EXPIRED", diffDays };
-      if (diffDays <= expiringSoonDays) return { status: "EXPIRING_SOON", diffDays };
-      return { status: "ACTIVE", diffDays };
-    }
-
-    function parseFlexibleDate(val) {
-      if (!val) return getTodayISO();
-      if (typeof val === "number") {
-        const utcDays = Math.floor(val - 25569);
-        const d = new Date(utcDays * 86400 * 1000);
-        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-      }
+    function parseAnyDate(val) {
+      if (!val) return null;
       const str = String(val).trim();
-      if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+      const iso = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+
+      const dMonY = str.match(/^(\d{1,2})[-/\s]?([A-Za-z]{3,})[-/\s]?(\d{2,4})$/);
+      if (dMonY) {
+        const day = Number(dMonY[1]);
+        const mIdx = MONTHS.findIndex(x => x.toLowerCase() === dMonY[2].slice(0, 3).toLowerCase());
+        const yr = dMonY[3].length === 2 ? Number("20" + dMonY[3]) : Number(dMonY[3]);
+        if (mIdx >= 0) return new Date(yr, mIdx, day);
+      }
+
       const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
       if (dmy) {
-        const yr = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
-        return `${yr}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+        const day = Number(dmy[1]);
+        const mIdx = Number(dmy[2]) - 1;
+        const yr = dmy[3].length === 2 ? Number("20" + dmy[3]) : Number(dmy[3]);
+        if (mIdx >= 0 && mIdx < 12) return new Date(yr, mIdx, day);
       }
-      const dMonY = str.match(/^(\d{1,2})[-/\s]([A-Za-z]{3,})[-/\s](\d{2,4})$/);
-      if (dMonY) {
-        const idx = MONTHS_SHORT.findIndex(m => m.toLowerCase() === dMonY[2].slice(0, 3).toLowerCase());
-        if (idx >= 0) {
-          const yr = dMonY[3].length === 2 ? `20${dMonY[3]}` : dMonY[3];
-          return `${yr}-${String(idx + 1).padStart(2, "0")}-${dMonY[1].padStart(2, "0")}`;
+      return null;
+    }
+
+    function addPlanMonths(ddMmmYyyy, plan) {
+      const start = parseAnyDate(ddMmmYyyy);
+      if (!start) return "";
+      const addM = (PLAN_CONFIG[plan] || PLAN_CONFIG["1M"]).months;
+      const targetM = start.getMonth() + addM;
+      const lastDay = new Date(start.getFullYear(), targetM + 1, 0).getDate();
+      return formatDisplayDate(new Date(start.getFullYear(), targetM, Math.min(start.getDate(), lastDay)));
+    }
+
+    function getDaysDiff(validDateStr) {
+      const exp = parseAnyDate(validDateStr);
+      if (!exp) return null;
+      const today = getTodayIST();
+      return Math.round((exp.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    }
+
+    function normalizeMobile(raw) {
+      let digits = String(raw || "").replace(/\D/g, "");
+      if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+      if (digits.length === 11 && digits.startsWith("0")) digits = digits.slice(1);
+      return digits;
+    }
+
+    // Smart Message Builder (English & Tamil)
+    function buildGymMessage(member, lang) {
+      const days = getDaysDiff(member.validDate);
+      const isExpired = days !== null && days < 0;
+      const isExpiringSoon = days !== null && days >= 0 && days <= 7;
+      const planLabel = (PLAN_CONFIG[member.plan] || PLAN_CONFIG["1M"]).label;
+
+      if (lang === "ta") {
+        const footer =
+          `\n\n💳 GPay / PhonePe: ${GYM_UPI}\n` +
+          `⏰ ஜிம் நேரம் (Mon–Sat): காலை 5:00 AM – 10:00 AM | மாலை 4:30 PM – 9:00 PM\n` +
+          `⏰ ஞாயிறு (Sunday): காலை 5:00 AM – 10:00 AM மட்டும்`;
+
+        if (isExpired) {
+          return (
+            `*RE GYM — கட்டணம் புதுப்பிப்பு நினைவூட்டல்*\n\n` +
+            `வணக்கம் *${member.name}* (ID: *#${member.memberId}*),\n` +
+            `உங்களது ஜிம் மெம்பர்ஷிப் *${member.validDate}* அன்று முடிவடைந்துவிட்டது (${Math.abs(days)} நாட்கள் ஆகிறது).\n` +
+            `தொடர்ந்து பயிற்சி செய்ய உங்கள் மெம்பர்ஷிப்பை உடனே புதுப்பிக்குமாறு கேட்டுக்கொள்கிறோம்.` +
+            footer
+          );
         }
+        if (isExpiringSoon) {
+          const dayTxt = days === 0 ? "இன்று முடிவடைகிறது" : `இன்னும் ${days} நாட்களில் (${member.validDate}) முடிவடைகிறது`;
+          return (
+            `*RE GYM — மெம்பர்ஷிப் நினைவூட்டல்*\n\n` +
+            `வணக்கம் *${member.name}* (ID: *#${member.memberId}*),\n` +
+            `உங்களது ஜிம் மெம்பர்ஷிப் ${dayTxt}.\n` +
+            `தடையின்றி தொடர்ந்து உடற்பயிற்சி செய்ய சரியான நேரத்தில் புதுப்பிக்குமாறு அன்புடன் கேட்டுக்கொள்கிறோம்.` +
+            footer
+          );
+        }
+        return (
+          `*RE GYM — மெம்பர்ஷிப் விவரம்*\n\n` +
+          `வணக்கம் *${member.name}* (ID: *#${member.memberId}*),\n` +
+          `உங்களது *${planLabel}* மெம்பர்ஷிப் *${member.renewalDate}* முதல் *${member.validDate}* வரை செயலில் உள்ளது. நன்றி!` +
+          `\n\n⏰ ஜிம் நேரம் (Mon–Sat): காலை 5:00 AM – 10:00 AM | மாலை 4:30 PM – 9:00 PM\n` +
+          `⏰ ஞாயிறு (Sunday): காலை 5:00 AM – 10:00 AM மட்டும்`
+        );
       }
-      const parsed = new Date(str);
-      if (!isNaN(parsed.getTime())) {
-        return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
+
+      // English Message
+      const enFooter =
+        `\n\n💳 GPay / PhonePe: ${GYM_UPI}\n` +
+        `⏰ Timings (Mon–Sat): Morning 5:00 AM – 10:00 AM | Evening 4:30 PM – 9:00 PM\n` +
+        `⏰ Sunday: Morning 5:00 AM – 10:00 AM Only`;
+
+      if (isExpired) {
+        return (
+          `*RE GYM — Membership Renewal Reminder*\n\n` +
+          `Hi *${member.name}* (ID: *#${member.memberId}*),\n` +
+          `Your gym membership expired on *${member.validDate}* (${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ago).\n` +
+          `Kindly renew your membership at the earliest to continue your workouts.` +
+          enFooter
+        );
       }
-      return getTodayISO();
+      if (isExpiringSoon) {
+        const dueTxt = days === 0 ? "expires *Today*" : `will expire in *${days} day${days === 1 ? "" : "s"}* on *${member.validDate}*`;
+        return (
+          `*RE GYM — Membership Renewal Reminder*\n\n` +
+          `Hi *${member.name}* (ID: *#${member.memberId}*),\n` +
+          `Your gym membership ${dueTxt}.\n` +
+          `Kindly renew on time to continue your workouts without any break.` +
+          enFooter
+        );
+      }
+      return (
+        `*RE GYM — Membership Confirmation*\n\n` +
+        `Hi *${member.name}* (ID: *#${member.memberId}*),\n` +
+        `Thank you! Your *${planLabel}* membership is active from *${member.renewalDate}* to *${member.validDate}*.` +
+        `\n\n⏰ Timings (Mon–Sat): Morning 5:00 AM – 10:00 AM | Evening 4:30 PM – 9:00 PM\n` +
+        `⏰ Sunday: Morning 5:00 AM – 10:00 AM Only`
+      );
     }
 
     function App() {
-      const [activeTab, setActiveTab] = useState("dashboard");
-      const [members, setMembers] = useState(() => {
-        try { return JSON.parse(localStorage.getItem("regym_members") || "[]"); } catch { return []; }
-      });
-      const [renewals, setRenewals] = useState(() => {
-        try { return JSON.parse(localStorage.getItem("regym_renewals") || "[]"); } catch { return []; }
-      });
-      const [syncState, setSyncState] = useState("syncing"); // syncing | live | error
+      // Auth & Security State (In-memory only, wiped on lock / 10-min idle)
+      const [sessionPwd, setSessionPwd] = useState("");
+      const [pwdInput, setPwdInput] = useState("");
+      const [authError, setAuthError] = useState("");
+      const [isAuthenticating, setIsAuthenticating] = useState(false);
+
+      // Core Data State
+      const [members, setMembers] = useState([]);
+      const [renewals, setRenewals] = useState([]);
+      const [isSyncing, setIsSyncing] = useState(false);
+      const [isSaving, setIsSaving] = useState(false);
+      const [lastSyncTime, setLastSyncTime] = useState("");
       const [toast, setToast] = useState(null);
 
-      // Gate Search State
+      // UI & Filter State
+      const [activeTab, setActiveTab] = useState("dashboard");
       const [gateQuery, setGateQuery] = useState("");
-      const [selectedMemberProfile, setSelectedMemberProfile] = useState(null);
+      const [dirSearch, setDirSearch] = useState("");
+      const [statusFilter, setStatusFilter] = useState("all");
+      const [planFilter, setPlanFilter] = useState("all");
 
-      // Add Member State
-      const [newForm, setNewForm] = useState({
-        memberId: "", name: "", mobile: "", plan: "1M", renewalDate: getTodayISO()
+      // Modals State
+      const [formModal, setFormModal] = useState(null); // { mode: 'add' | 'edit' | 'renew', data }
+      const [msgModal, setMsgModal] = useState(null); // member object
+      const [msgLang, setMsgLang] = useState("en");
+      const [copiedFlag, setCopiedFlag] = useState(false);
+
+      // Reminded Today Tracker (localStorage keyed by IST date)
+      const todayKey = `regym_reminded_${formatDisplayDate(getTodayIST())}`;
+      const [remindedIds, setRemindedIds] = useState(() => {
+        try { return JSON.parse(localStorage.getItem(todayKey) || "[]"); } catch { return []; }
       });
 
-      // Renewal State
-      const [renewSearchId, setRenewSearchId] = useState("");
-      const [renewTarget, setRenewTarget] = useState(null);
-      const [renewPlan, setRenewPlan] = useState("3M");
-      const [renewStartDate, setRenewStartDate] = useState(getTodayISO());
-
-      // Directory Filters
-      const [dirSearch, setDirSearch] = useState("");
-      const [dirFilter, setDirFilter] = useState("ALL");
-      const [editMember, setEditMember] = useState(null);
-
-      // Excel Import State
-      const [importMode, setImportMode] = useState("update");
-      const [importReport, setImportReport] = useState(null);
-      const fileInputRef = useRef(null);
-
-      const showToast = (msg, type = "success") => {
-        setToast({ msg, type });
+      const showToast = (text, type = "success") => {
+        setToast({ text, type });
         setTimeout(() => setToast(null), 3500);
       };
 
-      // Fetch live data from Google Sheet
-      const pullFromGoogleSheet = async (silent = false) => {
-        setSyncState("syncing");
-        try {
-          const res = await fetch(GOOGLE_SHEET_API_URL);
-          const data = await res.json();
-          if (data.status === "success" && Array.isArray(data.members)) {
-            const parsedMembers = data.members.slice(1)
-              .filter(r => r[0] && String(r[0]).trim() !== "")
-              .map(r => {
-                const plan = ["1M", "3M", "6M", "1Y"].includes(String(r[2]).trim().toUpperCase())
-                  ? String(r[2]).trim().toUpperCase() : "1M";
-                const rDate = parseFlexibleDate(r[3]);
-                const vDate = r[4] ? parseFlexibleDate(r[4]) : addCalendarMonths(rDate, plan);
-                return {
-                  memberId: String(r[0]).trim(),
-                  name: String(r[1] || "").trim(),
-                  plan,
-                  renewalDate: rDate,
-                  validDate: vDate,
-                  mobile: String(r[5] || "").trim(),
-                  createdAt: rDate
-                };
-              });
+      const markAsReminded = (memberId) => {
+        const idStr = String(memberId);
+        if (!remindedIds.includes(idStr)) {
+          const next = [...remindedIds, idStr];
+          setRemindedIds(next);
+          localStorage.setItem(todayKey, JSON.stringify(next));
+        }
+      };
 
-            const parsedRenewals = Array.isArray(data.renewals)
-              ? data.renewals.slice(1).filter(r => r[1]).map((r, i) => ({
-                  id: r[0] || `REN-${i}`,
-                  memberId: String(r[1]).trim(),
-                  memberName: String(r[2] || "").trim(),
-                  plan: String(r[3] || "1M").trim(),
-                  startDate: parseFlexibleDate(r[4]),
-                  expiryDate: parseFlexibleDate(r[5]),
-                  timestamp: String(r[6] || "")
-                }))
-              : [];
+      // Lock Session & Wipe Memory
+      const lockApp = (reason = "") => {
+        setSessionPwd("");
+        setMembers([]);
+        setRenewals([]);
+        setFormModal(null);
+        setMsgModal(null);
+        setPwdInput("");
+        if (reason) setAuthError(reason);
+      };
+
+      // 10-Minute Inactivity Auto-Lock
+      useEffect(() => {
+        if (!sessionPwd) return;
+        let timer = setTimeout(() => {
+          lockApp("Locked automatically after 10 minutes of inactivity.");
+        }, IDLE_LOCK_MS);
+
+        const resetTimer = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            lockApp("Locked automatically after 10 minutes of inactivity.");
+          }, IDLE_LOCK_MS);
+        };
+
+        const events = ["mousedown", "mousemove", "keydown", "scroll", "touchstart"];
+        events.forEach(ev => window.addEventListener(ev, resetTimer, { passive: true }));
+        return () => {
+          clearTimeout(timer);
+          events.forEach(ev => window.removeEventListener(ev, resetTimer));
+        };
+      }, [sessionPwd]);
+
+      // Fetch from Google Sheet using Server-Verified Password
+      const fetchFromServer = async (pwdToUse, isInitialLogin = false) => {
+        if (!pwdToUse) return;
+        if (isInitialLogin) setIsAuthenticating(true);
+        else setIsSyncing(true);
+        setAuthError("");
+
+        try {
+          const res = await fetch(`${GOOGLE_SHEET_API_URL}?pwd=${encodeURIComponent(pwdToUse)}`);
+          const data = await res.json();
+
+          if (data.status === "unauthorized") {
+            if (isInitialLogin) setAuthError("Wrong Password. Access Denied.");
+            else lockApp("Session expired or invalid password.");
+            return;
+          }
+
+          if (data.status === "success") {
+            const parsedMembers = (data.members || []).slice(1).filter(r => r[0]).map(r => ({
+              memberId: String(r[0]).trim(),
+              name: String(r[1] || "").trim(),
+              plan: ["1M", "3M", "6M", "1Y"].includes(String(r[2]).trim().toUpperCase()) ? String(r[2]).trim().toUpperCase() : "1M",
+              renewalDate: formatDisplayDate(parseAnyDate(r[3])) || String(r[3] || "").trim(),
+              validDate: formatDisplayDate(parseAnyDate(r[4])) || String(r[4] || "").trim(),
+              mobile: normalizeMobile(r[5]),
+              createdAt: formatDisplayDate(parseAnyDate(r[6])) || formatDisplayDate(parseAnyDate(r[3])) || ""
+            }));
+
+            const parsedRenewals = (data.renewals || []).slice(1).filter(r => r[1]).map(r => ({
+              id: String(r[0] || ""),
+              memberId: String(r[1] || "").trim(),
+              memberName: String(r[2] || "").trim(),
+              plan: String(r[3] || "1M").trim(),
+              startDate: formatDisplayDate(parseAnyDate(r[4])) || String(r[4] || ""),
+              expiryDate: formatDisplayDate(parseAnyDate(r[5])) || String(r[5] || ""),
+              timestamp: String(r[6] || "")
+            }));
 
             setMembers(parsedMembers);
             setRenewals(parsedRenewals);
-            localStorage.setItem("regym_members", JSON.stringify(parsedMembers));
-            localStorage.setItem("regym_renewals", JSON.stringify(parsedRenewals));
-            setSyncState("live");
-            if (!silent) showToast(`Synced ${parsedMembers.length} members`);
-          } else {
-            setSyncState("error");
+            setSessionPwd(pwdToUse);
+            setLastSyncTime(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }));
+            if (!isInitialLogin) showToast("Synced with Google Sheet!");
           }
         } catch (err) {
-          setSyncState("error");
-          if (!silent) showToast("Offline mode: using cached data", "error");
+          if (isInitialLogin) setAuthError("Network error connecting to Google Sheet.");
+          else showToast("Sync failed. Check internet connection.", "error");
+        } finally {
+          setIsAuthenticating(false);
+          setIsSyncing(false);
         }
       };
 
-      // Push updates silently to Google Sheet
-      const pushToGoogleSheet = async (updatedMembers, updatedRenewals) => {
-        localStorage.setItem("regym_members", JSON.stringify(updatedMembers));
-        localStorage.setItem("regym_renewals", JSON.stringify(updatedRenewals));
-        setSyncState("syncing");
+      const handleUnlockSubmit = (e) => {
+        e.preventDefault();
+        if (!pwdInput.trim()) return;
+        fetchFromServer(pwdInput.trim(), true);
+      };
+
+      // Row-Level Server Save (Multi-Device Safe)
+      const sendToServer = async (bodyObj) => {
+        setIsSaving(true);
         try {
-          await fetch(GOOGLE_SHEET_API_URL, {
+          const res = await fetch(GOOGLE_SHEET_API_URL, {
             method: "POST",
-            mode: "no-cors",
-            headers: { "Content-Type": "text/plain" },
-            body: JSON.stringify({
-              action: "sync_all",
-              members: updatedMembers,
-              renewals: updatedRenewals
-            })
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify({ ...bodyObj, pwd: sessionPwd })
           });
-          setSyncState("live");
+          const data = await res.json();
+          if (data.status === "unauthorized") {
+            lockApp("Session locked. Please re-enter password.");
+            return false;
+          }
+          if (data.status !== "success") {
+            showToast(data.message || "Error saving to sheet", "error");
+            return false;
+          }
+          setLastSyncTime(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }));
+          return true;
         } catch (err) {
-          setSyncState("error");
+          showToast("Network error while saving!", "error");
+          return false;
+        } finally {
+          setIsSaving(false);
         }
       };
 
-      useEffect(() => {
-        pullFromGoogleSheet(true);
-      }, []);
+      // KPI Metrics
+      const stats = useMemo(() => {
+        const todayStr = formatDisplayDate(getTodayIST());
+        let active = 0, expiringSoon = 0, expired = 0, todayNew = 0;
+        members.forEach(m => {
+          const d = getDaysDiff(m.validDate);
+          if (d === null || d < 0) expired++;
+          else if (d <= 7) { active++; expiringSoon++; }
+          else active++;
 
-      // Computed Stats
-      const enrichedMembers = useMemo(() => {
-        return members.map(m => ({
-          ...m,
-          ...getMemberStatus(m.validDate, 7)
-        }));
+          if (m.createdAt === todayStr || m.renewalDate === todayStr) todayNew++;
+        });
+        return { total: members.length, active, expiringSoon, expired, todayNew };
       }, [members]);
 
-      const stats = useMemo(() => {
-        const today = getTodayISO();
-        return {
-          total: enrichedMembers.length,
-          active: enrichedMembers.filter(m => m.status === "ACTIVE").length,
-          expiringSoon: enrichedMembers.filter(m => m.status === "EXPIRING_SOON").length,
-          expired: enrichedMembers.filter(m => m.status === "EXPIRED").length,
-          todayNew: enrichedMembers.filter(m => m.createdAt === today).length,
-          todayRenewals: renewals.filter(r => r.timestamp && r.timestamp.startsWith(today)).length
-        };
-      }, [enrichedMembers, renewals]);
-
-      // Gate Search Result
-      const gateResults = useMemo(() => {
+      // Gate Check-in Search
+      const gateMatches = useMemo(() => {
         const q = gateQuery.trim().toLowerCase();
         if (!q) return [];
-        const exactId = enrichedMembers.filter(m => m.memberId.toLowerCase() === q);
-        if (exactId.length > 0) return exactId;
-        return enrichedMembers.filter(m =>
+        return members.filter(m =>
           m.memberId.toLowerCase().includes(q) ||
           m.name.toLowerCase().includes(q) ||
-          m.mobile.includes(q)
-        ).slice(0, 6);
-      }, [gateQuery, enrichedMembers]);
+          (m.mobile && m.mobile.includes(q))
+        ).slice(0, 8);
+      }, [gateQuery, members]);
 
-      // Add New Member
-      const handleAddMember = async (e) => {
+      // Filtered Directory
+      const filteredMembers = useMemo(() => {
+        return members.filter(m => {
+          const q = dirSearch.trim().toLowerCase();
+          const matchQ = !q || m.memberId.toLowerCase().includes(q) || m.name.toLowerCase().includes(q) || (m.mobile && m.mobile.includes(q));
+          const matchPlan = planFilter === "all" || m.plan === planFilter;
+          const d = getDaysDiff(m.validDate);
+          let matchStatus = true;
+          if (statusFilter === "active") matchStatus = d !== null && d >= 0;
+          else if (statusFilter === "expiring") matchStatus = d !== null && d >= 0 && d <= 7;
+          else if (statusFilter === "expired") matchStatus = d === null || d < 0;
+          return matchQ && matchPlan && matchStatus;
+        });
+      }, [members, dirSearch, statusFilter, planFilter]);
+
+      // Open Add / Edit / Renew Modal
+      const openAddModal = () => {
+        const todayDisp = formatDisplayDate(getTodayIST());
+        setFormModal({
+          mode: "add",
+          oldMemberId: "",
+          memberId: "",
+          name: "",
+          plan: "1M",
+          renewalDate: todayDisp,
+          validDate: addPlanMonths(todayDisp, "1M"),
+          mobile: ""
+        });
+      };
+
+      const openEditModal = (m) => {
+        setFormModal({
+          mode: "edit",
+          oldMemberId: m.memberId,
+          memberId: m.memberId,
+          name: m.name,
+          plan: m.plan,
+          renewalDate: m.renewalDate,
+          validDate: m.validDate,
+          mobile: m.mobile || ""
+        });
+      };
+
+      const openRenewModal = (m) => {
+        const todayDisp = formatDisplayDate(getTodayIST());
+        const d = getDaysDiff(m.validDate);
+        // If still active, extend from current validDate; if expired, start from Today IST
+        const baseStart = (d !== null && d > 0) ? m.validDate : todayDisp;
+        setFormModal({
+          mode: "renew",
+          oldMemberId: m.memberId,
+          memberId: m.memberId,
+          name: m.name,
+          plan: m.plan,
+          renewalDate: baseStart,
+          validDate: addPlanMonths(baseStart, m.plan),
+          mobile: m.mobile || ""
+        });
+      };
+
+      // Duplicate Mobile Check (Allowed for family, shows warning)
+      const duplicateMobileOwners = useMemo(() => {
+        if (!formModal) return [];
+        const clean = normalizeMobile(formModal.mobile);
+        if (clean.length !== 10) return [];
+        return members.filter(m => m.mobile === clean && m.memberId !== formModal.oldMemberId);
+      }, [formModal, members]);
+
+      const handleFormSave = async (e) => {
         e.preventDefault();
-        const idClean = newForm.memberId.trim();
-        if (!idClean || !newForm.name.trim()) {
-          showToast("Member ID and Name are required", "error");
+        if (isSaving) return;
+
+        const cleanId = String(formModal.memberId).trim();
+        const cleanName = String(formModal.name).trim();
+        const cleanMob = normalizeMobile(formModal.mobile);
+
+        if (!cleanId || !cleanName) {
+          showToast("Member ID and Name are required.", "error");
           return;
         }
-        if (members.some(m => m.memberId.toLowerCase() === idClean.toLowerCase())) {
-          showToast(`Member ID ${idClean} already exists!`, "error");
+        if (cleanMob && cleanMob.length !== 10) {
+          showToast("Mobile number must be exact 10 digits (or leave blank).", "error");
           return;
         }
-        const validDate = addCalendarMonths(newForm.renewalDate, newForm.plan);
-        const created = {
-          memberId: idClean,
-          name: newForm.name.trim(),
-          mobile: newForm.mobile.trim(),
-          plan: newForm.plan,
-          renewalDate: newForm.renewalDate,
-          validDate,
-          createdAt: getTodayISO()
-        };
-        const initialRenewal = {
-          id: `REN-${Date.now()}`,
-          memberId: idClean,
-          memberName: created.name,
-          plan: created.plan,
-          startDate: created.renewalDate,
-          expiryDate: validDate,
-          timestamp: new Date().toISOString()
-        };
-        const nextMembers = [created, ...members];
-        const nextRenewals = [initialRenewal, ...renewals];
-        setMembers(nextMembers);
-        setRenewals(nextRenewals);
-        await pushToGoogleSheet(nextMembers, nextRenewals);
-        setNewForm({ memberId: "", name: "", mobile: "", plan: "1M", renewalDate: getTodayISO() });
-        showToast(`Member ${created.name} (#${idClean}) saved!`);
-      };
+        if (formModal.mode === "add" && members.some(m => m.memberId === cleanId)) {
+          showToast(`Member ID #${cleanId} already exists!`, "error");
+          return;
+        }
 
-      // Lookup Member for Renewal
-      const handleRenewLookup = (idVal) => {
-        setRenewSearchId(idVal);
-        const found = enrichedMembers.find(m => m.memberId.toLowerCase() === idVal.trim().toLowerCase());
-        setRenewTarget(found || null);
-        if (found) {
-          const suggestedStart = found.status === "EXPIRED" ? getTodayISO() : addOneDay(found.validDate);
-          setRenewStartDate(suggestedStart);
+        const todayDisp = formatDisplayDate(getTodayIST());
+        const existing = members.find(m => m.memberId === formModal.oldMemberId);
+        const memberObj = {
+          memberId: cleanId,
+          name: cleanName,
+          plan: formModal.plan,
+          renewalDate: formModal.renewalDate,
+          validDate: formModal.validDate,
+          mobile: cleanMob,
+          createdAt: formModal.mode === "add" ? todayDisp : (existing?.createdAt || formModal.renewalDate)
+        };
+
+        const renewalRec = (formModal.mode === "add" || formModal.mode === "renew") ? {
+          id: "REN-" + Date.now(),
+          memberId: cleanId,
+          memberName: cleanName,
+          plan: formModal.plan,
+          startDate: formModal.renewalDate,
+          expiryDate: formModal.validDate,
+          timestamp: new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
+        } : null;
+
+        const ok = await sendToServer({
+          action: "upsert_member",
+          oldMemberId: formModal.oldMemberId || cleanId,
+          member: memberObj,
+          renewalRecord: renewalRec
+        });
+
+        if (ok) {
+          setMembers(prev => {
+            const filtered = prev.filter(m => m.memberId !== (formModal.oldMemberId || cleanId));
+            return [memberObj, ...filtered];
+          });
+          if (renewalRec) setRenewals(prev => [renewalRec, ...prev]);
+          setFormModal(null);
+          showToast(
+            formModal.mode === "renew" ? `Renewed ${cleanName} (#${cleanId})!` :
+            formModal.mode === "edit" ? `Updated ${cleanName} (#${cleanId})` :
+            `Added ${cleanName} (#${cleanId})`
+          );
         }
       };
 
-      const handleConfirmRenewal = async (e) => {
-        e.preventDefault();
-        if (!renewTarget) return;
-        const newExpiry = addCalendarMonths(renewStartDate, renewPlan);
-        const nextMembers = members.map(m =>
-          m.memberId === renewTarget.memberId
-            ? { ...m, plan: renewPlan, renewalDate: renewStartDate, validDate: newExpiry }
-            : m
-        );
-        const renewalRecord = {
-          id: `REN-${Date.now()}`,
-          memberId: renewTarget.memberId,
-          memberName: renewTarget.name,
-          plan: renewPlan,
-          startDate: renewStartDate,
-          expiryDate: newExpiry,
-          timestamp: new Date().toISOString()
-        };
-        const nextRenewals = [renewalRecord, ...renewals];
-        setMembers(nextMembers);
-        setRenewals(nextRenewals);
-        await pushToGoogleSheet(nextMembers, nextRenewals);
-        showToast(`Renewed ${renewTarget.name} until ${formatDisplayDate(newExpiry)}`);
-        setRenewSearchId("");
-        setRenewTarget(null);
+      const handleDeleteMember = async (m) => {
+        if (!window.confirm(`Delete member ${m.name} (#${m.memberId}) permanently?`)) return;
+        const ok = await sendToServer({ action: "delete_member", memberId: m.memberId });
+        if (ok) {
+          setMembers(prev => prev.filter(x => x.memberId !== m.memberId));
+          showToast(`Deleted #${m.memberId}`);
+        }
       };
 
-      // Delete Member
-      const handleDeleteMember = async (memberId) => {
-        if (!window.confirm(`Delete Member ID #${memberId}?`)) return;
-        const nextMembers = members.filter(m => m.memberId !== memberId);
-        setMembers(nextMembers);
-        await pushToGoogleSheet(nextMembers, renewals);
-        showToast(`Deleted Member #${memberId}`);
+      // Excel Export & Import (with Automatic Protected Drive Backup)
+      const handleExportExcel = () => {
+        const rows = members.map(m => ({
+          "Member ID": m.memberId,
+          "Member Name": m.name,
+          "Membership Plan": m.plan,
+          "Renewal Date": m.renewalDate,
+          "Membership Valid Date": m.validDate,
+          "Mobile Number": m.mobile || ""
+        }));
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Members");
+        XLSX.writeFile(wb, `RE_GYM_Members_${formatDisplayDate(getTodayIST())}.xlsx`);
       };
 
-      // Save Edit
-      const handleSaveEdit = async (e) => {
-        e.preventDefault();
-        if (!editMember) return;
-        const recalculatedValid = addCalendarMonths(editMember.renewalDate, editMember.plan);
-        const nextMembers = members.map(m =>
-          m.memberId === editMember.memberId
-            ? { ...editMember, validDate: recalculatedValid }
-            : m
-        );
-        setMembers(nextMembers);
-        await pushToGoogleSheet(nextMembers, renewals);
-        setEditMember(null);
-        showToast("Member details updated!");
-      };
-
-      // Excel Import
-      const handleExcelUpload = (e) => {
-        const file = e.target.files[0];
+      const handleImportExcel = (e) => {
+        const file = e.target.files?.[0];
         if (!file) return;
         const reader = new FileReader();
         reader.onload = async (evt) => {
           try {
             const wb = XLSX.read(evt.target.result, { type: "binary" });
             const ws = wb.Sheets[wb.SheetNames[0]];
-            const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
-            let added = 0, updated = 0, skipped = 0, errors = [];
-            const map = new Map(members.map(m => [m.memberId.toLowerCase(), { ...m }]));
+            const json = XLSX.utils.sheet_to_json(ws, { defval: "" });
+            const todayDisp = formatDisplayDate(getTodayIST());
 
-            rows.forEach((row, idx) => {
-              const keys = Object.keys(row);
-              const findCol = (terms) => {
-                const k = keys.find(key => terms.some(t => key.toLowerCase().replace(/[^a-z0-9]/g, "").includes(t)));
-                return k ? row[k] : "";
-              };
-              const rawId = String(findCol(["memberid", "id"])).trim();
-              const rawName = String(findCol(["membername", "name"])).trim();
-              const rawPlan = String(findCol(["membershipplan", "plan"])).trim().toUpperCase();
-              const rawRenewal = findCol(["renewaldate", "startdate", "renewal"]);
-              const rawMobile = String(findCol(["mobilenumber", "mobile", "phone"])).trim();
-
-              if (!rawId || !rawName) {
-                errors.push(`Row ${idx + 2}: Missing Member ID or Name`);
-                return;
-              }
+            const mapped = json.map(row => {
+              const id = String(row["Member ID"] || row["ID"] || "").trim();
+              const name = String(row["Member Name"] || row["Name"] || "").trim();
+              const rawPlan = String(row["Membership Plan"] || row["Plan"] || "1M").trim().toUpperCase();
               const plan = ["1M", "3M", "6M", "1Y"].includes(rawPlan) ? rawPlan : "1M";
-              const rDate = parseFlexibleDate(rawRenewal);
-              const vDate = addCalendarMonths(rDate, plan);
-              const exists = map.has(rawId.toLowerCase());
+              const rDate = formatDisplayDate(parseAnyDate(row["Renewal Date"])) || todayDisp;
+              const vDate = formatDisplayDate(parseAnyDate(row["Membership Valid Date"])) || addPlanMonths(rDate, plan);
+              const mobile = normalizeMobile(row["Mobile Number"] || row["Mobile"]);
+              return { memberId: id, name, plan, renewalDate: rDate, validDate: vDate, mobile, createdAt: rDate };
+            }).filter(x => x.memberId && x.name);
 
-              if (exists && importMode === "skip") {
-                skipped++;
-              } else {
-                map.set(rawId.toLowerCase(), {
-                  memberId: rawId,
-                  name: rawName,
-                  plan,
-                  renewalDate: rDate,
-                  validDate: vDate,
-                  mobile: rawMobile,
-                  createdAt: exists ? map.get(rawId.toLowerCase()).createdAt : getTodayISO()
-                });
-                exists ? updated++ : added++;
-              }
-            });
+            if (!mapped.length) {
+              showToast("No valid rows found in Excel file.", "error");
+              return;
+            }
+            if (!window.confirm(`Import ${mapped.length} members? An automatic backup will be saved to your Drive folder first.`)) return;
 
-            const mergedList = Array.from(map.values());
-            setMembers(mergedList);
-            await pushToGoogleSheet(mergedList, renewals);
-            setImportReport({ total: rows.length, added, updated, skipped, errors });
-            showToast(`Imported: ${added} added, ${updated} updated`);
+            const ok = await sendToServer({ action: "bulk_import", members: mapped });
+            if (ok) {
+              await fetchFromServer(sessionPwd, false);
+              showToast(`Backed up & imported ${mapped.length} members!`);
+            }
           } catch (err) {
-            showToast("Failed to read Excel file", "error");
+            showToast("Failed to read Excel file.", "error");
           }
         };
         reader.readAsBinaryString(file);
         e.target.value = "";
       };
 
-      // Excel Export
-      const handleExportExcel = (listToExport = enrichedMembers, filename = "RE_GYM_Members.xlsx") => {
-        const exportRows = listToExport.map(m => ({
-          "Member ID": m.memberId,
-          "Member Name": m.name,
-          "Membership Plan": m.plan,
-          "Renewal Date": formatDisplayDate(m.renewalDate),
-          "Membership Valid Date": formatDisplayDate(m.validDate),
-          "Mobile Number": m.mobile,
-          "Status": m.status === "EXPIRING_SOON" ? "EXPIRING SOON" : m.status
-        }));
-        const ws = XLSX.utils.json_to_sheet(exportRows);
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, "Members");
-        XLSX.writeFile(wb, filename);
+      const handleManualDriveBackup = async () => {
+        const ok = await sendToServer({ action: "manual_backup" });
+        if (ok) showToast("Backup saved to your Restricted Drive Folder!");
       };
 
-      // Filtered Directory
-      const filteredDirectory = useMemo(() => {
-        return enrichedMembers.filter(m => {
-          if (dirFilter !== "ALL" && m.status !== dirFilter) return false;
-          if (dirSearch.trim()) {
-            const q = dirSearch.trim().toLowerCase();
-            return (
-              m.memberId.toLowerCase().includes(q) ||
-              m.name.toLowerCase().includes(q) ||
-              m.mobile.includes(q)
-            );
-          }
-          return true;
-        });
-      }, [enrichedMembers, dirFilter, dirSearch]);
+      // =======================================================================
+      // LOCK SCREEN (SERVER-VERIFIED PASSWORD)
+      // =======================================================================
+      if (!sessionPwd) {
+        return (
+          <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-950">
+            <div className="w-full max-w-sm bg-zinc-900 border border-zinc-800 rounded-2xl p-6 shadow-2xl">
+              <div className="flex flex-col items-center text-center mb-6">
+                <div className="w-14 h-14 rounded-2xl bg-lime-400 text-zinc-950 font-black text-2xl flex items-center justify-center mb-3 shadow-lg shadow-lime-400/20">
+                  RE
+                </div>
+                <h1 className="text-xl font-black tracking-tight text-white">RE GYM MANAGER</h1>
+                <p className="text-xs text-zinc-400 mt-1">Server-Protected Access • Auto-locks in 10 mins</p>
+              </div>
 
-      const navItems = [
-        { id: "dashboard", label: "Gate & Home", icon: "⚡" },
-        { id: "members", label: "Members", icon: "👥" },
-        { id: "add", label: "Add New", icon: "➕" },
-        { id: "renew", label: "Renewal", icon: "🔄" },
-        { id: "excel", label: "Excel Sync", icon: "📊" }
-      ];
+              <form onSubmit={handleUnlockSubmit} className="space-y-4">
+                <div>
+                  <input
+                    type="password"
+                    maxLength={20}
+                    value={pwdInput}
+                    onChange={e => setPwdInput(e.target.value)}
+                    placeholder="Enter Password"
+                    autoFocus
+                    disabled={isAuthenticating}
+                    className="w-full bg-zinc-950 border-2 border-zinc-700 focus:border-lime-400 rounded-xl px-4 py-3 text-center text-xl font-bold tracking-widest text-white outline-none transition"
+                  />
+                </div>
+                {authError && (
+                  <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 text-center font-medium">
+                    {authError}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  disabled={isAuthenticating || !pwdInput.trim()}
+                  className="w-full bg-lime-400 hover:bg-lime-300 disabled:opacity-50 text-zinc-950 font-extrabold py-3 rounded-xl transition cursor-pointer"
+                >
+                  {isAuthenticating ? "Verifying with Google Sheet..." : "Unlock System"}
+                </button>
+              </form>
+            </div>
+          </div>
+        );
+      }
 
+      // =======================================================================
+      // MAIN DASHBOARD
+      // =======================================================================
       return (
-        <div className="min-h-screen bg-zinc-950 text-white pb-24 md:pb-8 md:pl-64">
+        <div className="min-h-screen pb-16">
           {/* Toast Notification */}
           {toast && (
-            <div className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl font-semibold shadow-2xl border transition-all ${
-              toast.type === "error" ? "bg-red-950 border-red-500 text-red-200" : "bg-emerald-950 border-lime-400 text-lime-200"
+            <div className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl font-semibold text-sm shadow-xl border ${
+              toast.type === "error"
+                ? "bg-rose-950 border-rose-500 text-rose-200"
+                : "bg-zinc-900 border-lime-400 text-lime-300"
             }`}>
-              {toast.msg}
+              {toast.text}
             </div>
           )}
 
-          {/* Desktop Sidebar */}
-          <aside className="hidden md:flex fixed inset-y-0 left-0 w-64 bg-zinc-900 border-r border-zinc-800 flex-col p-5">
-            <div className="flex items-center gap-3 mb-8">
-              <div className="w-10 h-10 rounded-xl bg-lime-400 text-zinc-950 font-black flex items-center justify-center text-lg">RE</div>
-              <div>
-                <h1 className="font-black text-xl tracking-tight text-white">RE GYM</h1>
-                <p className="text-xs text-zinc-400">Membership Manager</p>
+          {/* Top Navigation Bar */}
+          <header className="sticky top-0 z-30 bg-zinc-950/90 backdrop-blur border-b border-zinc-800">
+            <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-lime-400 text-zinc-950 font-black text-lg flex items-center justify-center">
+                  RE
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h1 className="font-black text-base sm:text-lg tracking-tight text-white">RE GYM</h1>
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      {formatDisplayDate(getTodayIST())}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400">
+                    {lastSyncTime ? `Last synced: ${lastSyncTime}` : "Connected"} • Auto-lock: 10m
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => fetchFromServer(sessionPwd, false)}
+                  disabled={isSyncing}
+                  className="px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-bold text-zinc-200 transition cursor-pointer"
+                >
+                  {isSyncing ? "Syncing..." : "Live Sync ↻"}
+                </button>
+                <button
+                  onClick={openAddModal}
+                  className="px-3.5 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 text-xs font-black transition cursor-pointer"
+                >
+                  + Add Member
+                </button>
+                <button
+                  onClick={() => lockApp("")}
+                  title="Lock App Immediately"
+                  className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-bold transition cursor-pointer"
+                >
+                  🔒 Lock
+                </button>
               </div>
             </div>
-            <nav className="space-y-1.5 flex-1">
-              {navItems.map(item => (
+
+            {/* Sub-Tabs */}
+            <div className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto border-t border-zinc-900">
+              {[
+                { id: "dashboard", label: "Gate & Overview" },
+                { id: "directory", label: `All Members (${members.length})` },
+                { id: "renewals", label: `Renewal Log (${renewals.length})` },
+                { id: "backup", label: "Excel & Drive Backup" }
+              ].map(t => (
                 <button
-                  key={item.id}
-                  onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl font-semibold text-left transition ${
-                    activeTab === item.id ? "bg-lime-400 text-zinc-950" : "text-zinc-300 hover:bg-zinc-800"
+                  key={t.id}
+                  onClick={() => setActiveTab(t.id)}
+                  className={`px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap transition cursor-pointer ${
+                    activeTab === t.id
+                      ? "border-lime-400 text-lime-400"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  <span>{item.icon}</span>
-                  <span>{item.label}</span>
+                  {t.label}
                 </button>
               ))}
-            </nav>
-            <button
-              onClick={() => pullFromGoogleSheet(false)}
-              className="mt-4 w-full py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold flex items-center justify-center gap-2"
-            >
-              <span className={`w-2 h-2 rounded-full ${syncState === "live" ? "bg-lime-400" : syncState === "syncing" ? "bg-amber-400 animate-ping" : "bg-red-500"}`}></span>
-              {syncState === "live" ? "Cloud Synced" : syncState === "syncing" ? "Syncing..." : "Retry Sync"}
-            </button>
-          </aside>
-
-          {/* Top Mobile Header */}
-          <header className="sticky top-0 z-30 bg-zinc-950/90 backdrop-blur border-b border-zinc-800 px-4 py-3 flex items-center justify-between md:px-8">
-            <div className="flex items-center gap-2.5 md:hidden">
-              <div className="w-8 h-8 rounded-lg bg-lime-400 text-zinc-950 font-black flex items-center justify-center text-sm">RE</div>
-              <span className="font-black text-lg tracking-tight">RE GYM</span>
             </div>
-            <div className="hidden md:block text-sm text-zinc-400 font-medium">
-              Today: <span className="text-white font-bold">{formatDisplayDate(getTodayISO())}</span>
-            </div>
-            <button
-              onClick={() => pullFromGoogleSheet(false)}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-semibold"
-            >
-              <span className={`w-2 h-2 rounded-full ${syncState === "live" ? "bg-lime-400" : syncState === "syncing" ? "bg-amber-400 animate-pulse" : "bg-red-500"}`}></span>
-              <span>{syncState === "live" ? "Live Sync" : syncState === "syncing" ? "Syncing..." : "Offline"}</span>
-              <span className="text-zinc-400">↻</span>
-            </button>
           </header>
 
-          {/* Main Workspace */}
-          <main className="max-w-5xl mx-auto p-4 md:p-8 space-y-6">
+          <main className="max-w-7xl mx-auto px-4 pt-6 space-y-6">
+            {/* KPI Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <button onClick={() => { setStatusFilter("all"); setActiveTab("directory"); }} className="bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-2xl p-4 text-left transition cursor-pointer">
+                <div className="text-xs text-zinc-400 font-medium">Total Members</div>
+                <div className="text-2xl font-black text-white mt-1">{stats.total}</div>
+              </button>
+              <button onClick={() => { setStatusFilter("active"); setActiveTab("directory"); }} className="bg-zinc-900 border border-zinc-800 hover:border-emerald-500/40 rounded-2xl p-4 text-left transition cursor-pointer">
+                <div className="text-xs text-emerald-400 font-medium">Active</div>
+                <div className="text-2xl font-black text-emerald-300 mt-1">{stats.active}</div>
+              </button>
+              <button onClick={() => { setStatusFilter("expiring"); setActiveTab("directory"); }} className="bg-zinc-900 border border-zinc-800 hover:border-amber-500/40 rounded-2xl p-4 text-left transition cursor-pointer">
+                <div className="text-xs text-amber-400 font-medium">Expiring ≤ 7d</div>
+                <div className="text-2xl font-black text-amber-300 mt-1">{stats.expiringSoon}</div>
+              </button>
+              <button onClick={() => { setStatusFilter("expired"); setActiveTab("directory"); }} className="bg-zinc-900 border border-zinc-800 hover:border-rose-500/40 rounded-2xl p-4 text-left transition cursor-pointer">
+                <div className="text-xs text-rose-400 font-medium">Expired</div>
+                <div className="text-2xl font-black text-rose-300 mt-1">{stats.expired}</div>
+              </button>
+              <div className="col-span-2 sm:col-span-1 bg-zinc-900 border border-zinc-800 rounded-2xl p-4">
+                <div className="text-xs text-lime-400 font-medium">Today's New / Renewed</div>
+                <div className="text-2xl font-black text-lime-300 mt-1">{stats.todayNew}</div>
+              </div>
+            </div>
 
-            {/* TAB 1: DASHBOARD & INSTANT GATE CHECK-IN */}
+            {/* TAB 1: GATE CHECK-IN & PRIORITY ALERTS */}
             {activeTab === "dashboard" && (
-              <>
-                {/* Prominent Member ID Search Box */}
-                <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 md:p-6 shadow-xl">
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="text-xs font-bold uppercase tracking-wider text-lime-400">
-                      Instant Reception Gate Check-In
-                    </label>
-                    {gateQuery && (
-                      <button onClick={() => setGateQuery("")} className="text-xs text-zinc-400 hover:text-white">
-                        Clear ✕
-                      </button>
-                    )}
-                  </div>
+              <div className="space-y-6">
+                {/* Instant Gate Check-In */}
+                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-lime-400 mb-2">
+                    Instant Gate Check-In (Search ID, Name, or Mobile)
+                  </label>
                   <input
                     type="text"
                     value={gateQuery}
-                    onChange={(e) => setGateQuery(e.target.value)}
-                    placeholder="Enter Member ID (e.g. 7637), Name, or Mobile..."
-                    className="w-full bg-zinc-950 border-2 border-zinc-700 focus:border-lime-400 rounded-xl px-4 py-4 text-xl md:text-2xl font-bold text-white placeholder-zinc-500 outline-none transition"
+                    onChange={e => setGateQuery(e.target.value)}
+                    placeholder="Type Member ID (e.g. 7637) or Name..."
+                    className="w-full bg-zinc-950 border-2 border-zinc-700 focus:border-lime-400 rounded-xl px-4 py-3.5 text-base font-semibold text-white outline-none"
                   />
 
-                  {/* Instant Verification Card */}
-                  {gateQuery.trim() !== "" && (
-                    <div className="mt-4 space-y-3">
-                      {gateResults.length === 0 ? (
-                        <div className="p-6 rounded-2xl bg-zinc-800/80 border-2 border-zinc-600 text-center">
-                          <div className="inline-block px-4 py-1.5 rounded-full bg-zinc-700 text-zinc-200 font-black text-sm tracking-wider mb-2">
-                            GREY – MEMBER NOT FOUND
-                          </div>
-                          <p className="text-zinc-300 text-sm">No record matches "{gateQuery}"</p>
-                          <button
-                            onClick={() => {
-                              setNewForm({ ...newForm, memberId: gateQuery.trim() });
-                              setActiveTab("add");
-                            }}
-                            className="mt-3 px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 font-bold text-sm"
-                          >
-                            + Register New Member
-                          </button>
-                        </div>
-                      ) : (
-                        gateResults.map(m => {
-                          const isGreen = m.status === "ACTIVE";
-                          const isOrange = m.status === "EXPIRING_SOON";
-                          const bannerStyle = isGreen
-                            ? "bg-emerald-950/90 border-lime-400"
-                            : isOrange
-                            ? "bg-amber-950/90 border-orange-500"
-                            : "bg-red-950/90 border-red-500";
-                          const badgeStyle = isGreen
-                            ? "bg-lime-400 text-zinc-950"
-                            : isOrange
-                            ? "bg-orange-500 text-zinc-950"
-                            : "bg-red-500 text-white";
+                  {gateMatches.length > 0 && (
+                    <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                      {gateMatches.map(m => {
+                        const d = getDaysDiff(m.validDate);
+                        const isExp = d === null || d < 0;
+                        const isSoon = !isExp && d <= 7;
+                        const reminded = remindedIds.includes(m.memberId);
 
-                          return (
-                            <div key={m.memberId} className={`p-5 rounded-2xl border-2 ${bannerStyle} transition-all`}>
-                              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                                <span className={`px-4 py-1.5 rounded-full font-black text-sm md:text-base tracking-wide ${badgeStyle}`}>
-                                  {isGreen ? "GREEN – ACTIVE" : isOrange ? "ORANGE – EXPIRING SOON" : "RED – EXPIRED"}
-                                </span>
-                                <span className="text-sm font-bold px-3 py-1 rounded-lg bg-black/40">
-                                  {m.diffDays >= 0 ? `${m.diffDays} days remaining` : `Expired ${Math.abs(m.diffDays)} days ago`}
-                                </span>
+                        return (
+                          <div key={m.memberId} className={`rounded-2xl p-4 border-2 ${
+                            isExp ? "bg-rose-950/30 border-rose-500/60" :
+                            isSoon ? "bg-amber-950/30 border-amber-500/60" :
+                            "bg-emerald-950/20 border-emerald-500/50"
+                          }`}>
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-black px-2 py-0.5 rounded bg-zinc-800 text-lime-300">#{m.memberId}</span>
+                                  <span className={`text-xs font-bold px-2 py-0.5 rounded border ${(PLAN_CONFIG[m.plan] || PLAN_CONFIG["1M"]).badge}`}>{m.plan}</span>
+                                  {reminded && <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-sky-500/20 text-sky-300">✓ Reminded Today</span>}
+                                </div>
+                                <h3 className="text-lg font-black text-white mt-1">{m.name}</h3>
+                                <p className="text-xs text-zinc-300 mt-0.5">
+                                  Mobile: <span className="font-semibold text-white">{m.mobile || "Not Added"}</span>
+                                </p>
                               </div>
-                              <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-sm">
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Member ID</p>
-                                  <p className="font-black text-lg text-white">#{m.memberId}</p>
-                                </div>
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Member Name</p>
-                                  <p className="font-bold text-lg text-white">{m.name}</p>
-                                </div>
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Plan</p>
-                                  <p className="font-bold text-white">{PLAN_LABELS[m.plan] || m.plan}</p>
-                                </div>
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Renewal Date</p>
-                                  <p className="font-semibold text-zinc-200">{formatDisplayDate(m.renewalDate)}</p>
-                                </div>
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Expiry Date</p>
-                                  <p className="font-black text-base text-white">{formatDisplayDate(m.validDate)}</p>
-                                </div>
-                                <div>
-                                  <p className="text-zinc-400 text-xs">Mobile</p>
-                                  <p className="font-semibold text-zinc-200">{m.mobile || "-"}</p>
-                                </div>
-                              </div>
-                              {!isGreen && (
-                                <div className="mt-4 pt-3 border-t border-white/10 flex gap-2">
-                                  <button
-                                    onClick={() => {
-                                      handleRenewLookup(m.memberId);
-                                      setActiveTab("renew");
-                                    }}
-                                    className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 font-bold text-sm"
-                                  >
-                                    Renew Membership Now →
-                                  </button>
-                                </div>
-                              )}
+                              <span className={`text-xs font-black px-2.5 py-1 rounded-lg ${
+                                isExp ? "bg-rose-500 text-white" : isSoon ? "bg-amber-400 text-zinc-950" : "bg-emerald-400 text-zinc-950"
+                              }`}>
+                                {isExp ? `EXPIRED (${Math.abs(d || 0)}d ago)` : d === 0 ? "EXPIRES TODAY" : `${d} DAYS LEFT`}
+                              </span>
                             </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
-                </section>
 
-                {/* KPI Stats Grid */}
-                <section className="grid grid-cols-2 md:grid-cols-3 gap-3 md:gap-4">
-                  <div className="bg-zinc-900 border border-zinc-800 p-4 rounded-2xl">
-                    <p className="text-xs text-zinc-400 font-semibold">Total Members</p>
-                    <p className="text-3xl font-black mt-1 text-white">{stats.total}</p>
-                  </div>
-                  <div className="bg-zinc-900 border border-lime-400/30 p-4 rounded-2xl">
-                    <p className="text-xs text-lime-400 font-semibold">Active Members</p>
-                    <p className="text-3xl font-black mt-1 text-lime-400">{stats.active}</p>
-                  </div>
-                  <div className="bg-zinc-900 border border-orange-500/30 p-4 rounded-2xl">
-                    <p className="text-xs text-orange-400 font-semibold">Expiring Soon (≤7d)</p>
-                    <p className="text-3xl font-black mt-1 text-orange-400">{stats.expiringSoon}</p>
-                  </div>
-                  <div className="bg-zinc-900 border border-red-500/30 p-4 rounded-2xl">
-                    <p className="text-xs text-red-400 font-semibold">Expired Members</p>
-                    <p className="text-3xl font-black mt-1 text-red-400">{stats.expired}</p>
-                  </div>
-                  <div className="bg-zinc-900 border border-zinc-800 p-4 rounded-2xl">
-                    <p className="text-xs text-zinc-400 font-semibold">Today's New</p>
-                    <p className="text-3xl font-black mt-1 text-white">{stats.todayNew}</p>
-                  </div>
-                  <div className="bg-zinc-900 border border-zinc-800 p-4 rounded-2xl">
-                    <p className="text-xs text-zinc-400 font-semibold">Today's Renewals</p>
-                    <p className="text-3xl font-black mt-1 text-white">{stats.todayRenewals}</p>
-                  </div>
-                </section>
+                            <div className="mt-3 pt-3 border-t border-zinc-800/80 flex items-center justify-between text-xs text-zinc-300">
+                              <span>Joined/Renewed: <strong className="text-white">{m.renewalDate}</strong></span>
+                              <span>Valid Till: <strong className="text-white">{m.validDate}</strong></span>
+                            </div>
 
-                {/* Expiring Next 7 Days List */}
-                <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 md:p-6">
-                  <h2 className="font-bold text-lg text-orange-400 mb-3">Expiring Within Next 7 Days</h2>
-                  {enrichedMembers.filter(m => m.status === "EXPIRING_SOON").length === 0 ? (
-                    <p className="text-sm text-zinc-400">No memberships expiring in the next 7 days.</p>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {enrichedMembers.filter(m => m.status === "EXPIRING_SOON").map(m => (
-                        <div key={m.memberId} className="flex items-center justify-between p-3 rounded-xl bg-zinc-950 border border-zinc-800">
-                          <div>
-                            <p className="font-bold text-white">#{m.memberId} • {m.name}</p>
-                            <p className="text-xs text-orange-400">Valid until {formatDisplayDate(m.validDate)} ({m.diffDays}d left)</p>
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <button onClick={() => openRenewModal(m)} className="flex-1 bg-lime-400 hover:bg-lime-300 text-zinc-950 font-extrabold py-2 px-3 rounded-xl text-xs cursor-pointer">
+                                ↻ Renew
+                              </button>
+                              <button onClick={() => { setMsgLang("en"); setCopiedFlag(false); setMsgModal(m); }} className="flex-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold py-2 px-3 rounded-xl text-xs cursor-pointer">
+                                💬 Reminder
+                              </button>
+                              {m.mobile && (
+                                <a href={`tel:+91${m.mobile}`} className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold py-2 px-3 rounded-xl text-xs">
+                                  📞 Call
+                                </a>
+                              )}
+                              <button onClick={() => openEditModal(m)} className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold py-2 px-3 rounded-xl text-xs cursor-pointer">
+                                Edit
+                              </button>
+                            </div>
                           </div>
-                          <button
-                            onClick={() => {
-                              handleRenewLookup(m.memberId);
-                              setActiveTab("renew");
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-orange-500 text-zinc-950 font-bold text-xs"
-                          >
-                            Renew
-                          </button>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
-                </section>
-              </>
-            )}
-
-            {/* TAB 2: MEMBER DIRECTORY */}
-            {activeTab === "members" && (
-              <section className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="text-xl font-black">All Members ({filteredDirectory.length})</h2>
-                  <button
-                    onClick={() => handleExportExcel(filteredDirectory, "RE_GYM_Filtered_Members.xlsx")}
-                    className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-lime-400"
-                  >
-                    ⬇ Export Excel
-                  </button>
                 </div>
 
-                <div className="flex flex-col md:flex-row gap-3">
+                {/* Quick Action List: Expiring Soon & Recently Expired */}
+                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
+                  <div className="flex items-center justify-between mb-4">
+                    <h2 className="text-sm font-black uppercase tracking-wider text-amber-400">
+                      Priority Renewal Reminders (Expiring ≤ 7 Days & Expired)
+                    </h2>
+                    <button onClick={() => { setStatusFilter("expiring"); setActiveTab("directory"); }} className="text-xs text-lime-400 hover:underline font-semibold cursor-pointer">
+                      View All →
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-400">
+                          <th className="py-2.5 px-3">ID</th>
+                          <th className="py-2.5 px-3">Name</th>
+                          <th className="py-2.5 px-3">Valid Date</th>
+                          <th className="py-2.5 px-3">Status</th>
+                          <th className="py-2.5 px-3 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-800/60">
+                        {members
+                          .filter(m => { const d = getDaysDiff(m.validDate); return d !== null && d <= 7; })
+                          .sort((a, b) => (getDaysDiff(b.validDate) ?? -999) - (getDaysDiff(a.validDate) ?? -999))
+                          .slice(0, 15)
+                          .map(m => {
+                            const d = getDaysDiff(m.validDate);
+                            const reminded = remindedIds.includes(m.memberId);
+                            return (
+                              <tr key={m.memberId} className="hover:bg-zinc-800/40">
+                                <td className="py-2.5 px-3 font-black text-lime-300">#{m.memberId}</td>
+                                <td className="py-2.5 px-3 font-bold text-white">
+                                  {m.name}
+                                  {reminded && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">✓ Reminded</span>}
+                                </td>
+                                <td className="py-2.5 px-3 text-zinc-300">{m.validDate}</td>
+                                <td className="py-2.5 px-3">
+                                  <span className={`px-2 py-0.5 rounded font-bold ${
+                                    d < 0 ? "bg-rose-500/20 text-rose-300" : "bg-amber-500/20 text-amber-300"
+                                  }`}>
+                                    {d < 0 ? `${Math.abs(d)}d overdue` : d === 0 ? "Today" : `${d}d left`}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-right space-x-1.5 whitespace-nowrap">
+                                  <button onClick={() => { setMsgLang("en"); setCopiedFlag(false); setMsgModal(m); }} className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-bold hover:bg-emerald-500/30 cursor-pointer">
+                                    💬 Remind
+                                  </button>
+                                  <button onClick={() => openRenewModal(m)} className="px-2.5 py-1 rounded-lg bg-lime-400 text-zinc-950 font-extrabold hover:bg-lime-300 cursor-pointer">
+                                    ↻ Renew
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 2: FULL DIRECTORY */}
+            {activeTab === "directory" && (
+              <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-4">
+                <div className="flex flex-wrap gap-3 items-center justify-between">
                   <input
                     type="text"
                     value={dirSearch}
-                    onChange={(e) => setDirSearch(e.target.value)}
+                    onChange={e => setDirSearch(e.target.value)}
                     placeholder="Search ID, Name, or Mobile..."
-                    className="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 text-sm outline-none focus:border-lime-400"
+                    className="flex-1 min-w-[220px] bg-zinc-950 border border-zinc-700 focus:border-lime-400 rounded-xl px-3.5 py-2 text-sm text-white outline-none"
                   />
-                  <div className="flex gap-1.5 overflow-x-auto pb-1">
-                    {["ALL", "ACTIVE", "EXPIRING_SOON", "EXPIRED"].map(f => (
+                  <div className="flex flex-wrap gap-2">
+                    {["all", "active", "expiring", "expired"].map(st => (
                       <button
-                        key={f}
-                        onClick={() => setDirFilter(f)}
-                        className={`px-3 py-2 rounded-xl text-xs font-bold whitespace-nowrap ${
-                          dirFilter === f ? "bg-lime-400 text-zinc-950" : "bg-zinc-900 text-zinc-300 border border-zinc-800"
+                        key={st}
+                        onClick={() => setStatusFilter(st)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold capitalize cursor-pointer ${
+                          statusFilter === st ? "bg-lime-400 text-zinc-950" : "bg-zinc-800 text-zinc-300"
                         }`}
                       >
-                        {f.replace("_", " ")}
+                        {st === "expiring" ? "Expiring ≤7d" : st}
                       </button>
                     ))}
+                    <select
+                      value={planFilter}
+                      onChange={e => setPlanFilter(e.target.value)}
+                      className="bg-zinc-800 text-zinc-200 text-xs font-bold rounded-xl px-3 py-1.5 outline-none"
+                    >
+                      <option value="all">All Plans</option>
+                      <option value="1M">1M</option>
+                      <option value="3M">3M</option>
+                      <option value="6M">6M</option>
+                      <option value="1Y">1Y</option>
+                    </select>
                   </div>
                 </div>
 
-                <div className="space-y-2.5">
-                  {filteredDirectory.map(m => (
-                    <div key={m.memberId} className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-black text-lime-400">#{m.memberId}</span>
-                          <span className="font-bold text-white text-base">{m.name}</span>
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                            m.status === "ACTIVE" ? "bg-lime-400/20 text-lime-400" :
-                            m.status === "EXPIRING_SOON" ? "bg-orange-500/20 text-orange-400" :
-                            "bg-red-500/20 text-red-400"
-                          }`}>
-                            {m.status.replace("_", " ")}
-                          </span>
-                        </div>
-                        <p className="text-xs text-zinc-400 mt-1">
-                          Plan: <strong className="text-zinc-200">{m.plan}</strong> • Valid: <strong className="text-zinc-200">{formatDisplayDate(m.validDate)}</strong> • Mobile: {m.mobile || "-"}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => setSelectedMemberProfile(m)}
-                          className="px-3 py-1.5 rounded-lg bg-zinc-800 text-xs font-semibold"
-                        >
-                          History
-                        </button>
-                        <button
-                          onClick={() => setEditMember(m)}
-                          className="px-3 py-1.5 rounded-lg bg-zinc-800 text-xs font-semibold text-amber-300"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => handleDeleteMember(m.memberId)}
-                          className="px-3 py-1.5 rounded-lg bg-red-950 text-xs font-semibold text-red-300"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  {filteredDirectory.length === 0 && (
-                    <p className="text-center text-zinc-500 py-8 text-sm">No members found.</p>
-                  )}
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-zinc-800 text-zinc-400">
+                        <th className="py-3 px-3">ID</th>
+                        <th className="py-3 px-3">Member Name</th>
+                        <th className="py-3 px-3">Plan</th>
+                        <th className="py-3 px-3">Renewal Date</th>
+                        <th className="py-3 px-3">Valid Date</th>
+                        <th className="py-3 px-3">Mobile</th>
+                        <th className="py-3 px-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {filteredMembers.map(m => {
+                        const d = getDaysDiff(m.validDate);
+                        const isExp = d === null || d < 0;
+                        const isSoon = !isExp && d <= 7;
+                        const reminded = remindedIds.includes(m.memberId);
+
+                        return (
+                          <tr key={m.memberId} className="hover:bg-zinc-800/40">
+                            <td className="py-3 px-3 font-black text-lime-300">#{m.memberId}</td>
+                            <td className="py-3 px-3 font-bold text-white">
+                              {m.name}
+                              {reminded && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">✓ Reminded</span>}
+                            </td>
+                            <td className="py-3 px-3">
+                              <span className={`px-2 py-0.5 rounded border font-bold ${(PLAN_CONFIG[m.plan] || PLAN_CONFIG["1M"]).badge}`}>{m.plan}</span>
+                            </td>
+                            <td className="py-3 px-3 text-zinc-300">{m.renewalDate}</td>
+                            <td className="py-3 px-3">
+                              <span className={`font-bold ${isExp ? "text-rose-400" : isSoon ? "text-amber-300" : "text-emerald-300"}`}>
+                                {m.validDate}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 font-mono text-zinc-200">{m.mobile || <span className="text-zinc-600">—</span>}</td>
+                            <td className="py-3 px-3 text-right space-x-1.5 whitespace-nowrap">
+                              <button onClick={() => { setMsgLang("en"); setCopiedFlag(false); setMsgModal(m); }} title="WhatsApp Reminder / Receipt" className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 font-bold hover:bg-emerald-500/30 cursor-pointer">
+                                💬
+                              </button>
+                              {m.mobile && (
+                                <a href={`tel:+91${m.mobile}`} title="Call Member" className="inline-block px-2.5 py-1 rounded-lg bg-zinc-800 text-zinc-200 font-bold hover:bg-zinc-700">
+                                  📞
+                                </a>
+                              )}
+                              <button onClick={() => openRenewModal(m)} className="px-2.5 py-1 rounded-lg bg-lime-400 text-zinc-950 font-extrabold hover:bg-lime-300 cursor-pointer">
+                                Renew
+                              </button>
+                              <button onClick={() => openEditModal(m)} className="px-2.5 py-1 rounded-lg bg-zinc-800 text-zinc-300 font-bold hover:bg-zinc-700 cursor-pointer">
+                                Edit
+                              </button>
+                              <button onClick={() => handleDeleteMember(m)} className="px-2 py-1 rounded-lg bg-rose-500/15 text-rose-400 font-bold hover:bg-rose-500/25 cursor-pointer">
+                                ✕
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
-              </section>
+              </div>
             )}
 
-            {/* TAB 3: ADD NEW MEMBER */}
-            {activeTab === "add" && (
-              <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 md:p-6 max-w-xl mx-auto">
-                <h2 className="text-xl font-black mb-4">Register New Member</h2>
-                <form onSubmit={handleAddMember} className="space-y-4">
-                  <div>
-                    <label className="block text-xs text-zinc-400 font-bold mb-1">Member ID *</label>
-                    <input
-                      type="text"
-                      required
-                      value={newForm.memberId}
-                      onChange={e => setNewForm({ ...newForm, memberId: e.target.value })}
-                      placeholder="e.g. 7637"
-                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-bold outline-none focus:border-lime-400"
-                    />
+            {/* TAB 3: RENEWAL HISTORY LOG */}
+            {activeTab === "renewals" && (
+              <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5">
+                <h2 className="text-sm font-black uppercase tracking-wider text-lime-400 mb-4">Membership Renewal Audit Log</h2>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-zinc-800 text-zinc-400">
+                        <th className="py-2.5 px-3">Member ID</th>
+                        <th className="py-2.5 px-3">Name</th>
+                        <th className="py-2.5 px-3">Plan</th>
+                        <th className="py-2.5 px-3">Start Date</th>
+                        <th className="py-2.5 px-3">Expiry Date</th>
+                        <th className="py-2.5 px-3">Recorded At</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {renewals.map((r, i) => (
+                        <tr key={r.id || i} className="hover:bg-zinc-800/40">
+                          <td className="py-2.5 px-3 font-black text-lime-300">#{r.memberId}</td>
+                          <td className="py-2.5 px-3 font-bold text-white">{r.memberName}</td>
+                          <td className="py-2.5 px-3">{r.plan}</td>
+                          <td className="py-2.5 px-3 text-zinc-300">{r.startDate}</td>
+                          <td className="py-2.5 px-3 text-emerald-300 font-bold">{r.expiryDate}</td>
+                          <td className="py-2.5 px-3 text-zinc-400">{r.timestamp}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: EXCEL & RESTRICTED DRIVE BACKUP */}
+            {activeTab === "backup" && (
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                  <h3 className="text-base font-black text-white">Protected Google Drive Backup</h3>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    Backups are saved directly to your Restricted ("Only You") Google Drive folder. Automatic daily backup runs at 10:00 PM IST and keeps the last 30 days clean.
+                  </p>
+                  <button
+                    onClick={handleManualDriveBackup}
+                    disabled={isSaving}
+                    className="w-full py-3 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black text-xs cursor-pointer"
+                  >
+                    {isSaving ? "Saving Backup..." : "☁ Backup to Restricted Drive Folder Now"}
+                  </button>
+                </div>
+
+                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-3">
+                  <h3 className="text-base font-black text-white">Excel Export & Bulk Import</h3>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    Download a local Excel copy anytime, or bulk-import updates (an automatic safety backup is created in your Drive folder before any import).
+                  </p>
+                  <div className="flex gap-2">
+                    <button onClick={handleExportExcel} className="flex-1 py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs cursor-pointer">
+                      ⬇ Download .xlsx
+                    </button>
+                    <label className="flex-1 py-3 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 font-bold text-xs text-center cursor-pointer">
+                      ⬆ Import .xlsx
+                      <input type="file" accept=".xlsx,.xls,.csv" onChange={handleImportExcel} className="hidden" />
+                    </label>
                   </div>
-                  <div>
-                    <label className="block text-xs text-zinc-400 font-bold mb-1">Member Full Name *</label>
-                    <input
-                      type="text"
-                      required
-                      value={newForm.name}
-                      onChange={e => setNewForm({ ...newForm, name: e.target.value })}
-                      placeholder="e.g. Seralathan A"
-                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-semibold outline-none focus:border-lime-400"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-zinc-400 font-bold mb-1">Mobile Number</label>
-                    <input
-                      type="tel"
-                      value={newForm.mobile}
-                      onChange={e => setNewForm({ ...newForm, mobile: e.target.value })}
-                      placeholder="e.g. 9876543210"
-                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-semibold outline-none focus:border-lime-400"
-                    />
-                  </div>
+                </div>
+              </div>
+            )}
+          </main>
+
+          {/* ================================================================= */}
+          {/* MODAL: ADD / EDIT / RENEW MEMBER                                  */}
+          {/* ================================================================= */}
+          {formModal && (
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl p-6 shadow-2xl">
+                <div className="flex items-center justify-between mb-4">
+                  <h2 className="text-lg font-black text-white">
+                    {formModal.mode === "add" ? "Add New Member" : formModal.mode === "renew" ? `Renew #${formModal.memberId}` : `Edit #${formModal.memberId}`}
+                  </h2>
+                  <button onClick={() => setFormModal(null)} className="text-zinc-400 hover:text-white text-lg font-bold cursor-pointer">✕</button>
+                </div>
+
+                <form onSubmit={handleFormSave} className="space-y-3.5 text-xs">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs text-zinc-400 font-bold mb-1">Membership Plan</label>
+                      <label className="block text-zinc-400 font-bold mb-1">Member ID *</label>
+                      <input
+                        type="text"
+                        required
+                        disabled={formModal.mode === "renew"}
+                        value={formModal.memberId}
+                        onChange={e => setFormModal({ ...formModal, memberId: e.target.value })}
+                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-lime-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-400 font-bold mb-1">Plan *</label>
                       <select
-                        value={newForm.plan}
-                        onChange={e => setNewForm({ ...newForm, plan: e.target.value })}
-                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-bold outline-none focus:border-lime-400"
+                        value={formModal.plan}
+                        onChange={e => {
+                          const newPlan = e.target.value;
+                          setFormModal({
+                            ...formModal,
+                            plan: newPlan,
+                            validDate: addPlanMonths(formModal.renewalDate, newPlan)
+                          });
+                        }}
+                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-lime-400"
                       >
                         <option value="1M">1M (1 Month)</option>
                         <option value="3M">3M (3 Months)</option>
@@ -841,255 +1101,182 @@
                         <option value="1Y">1Y (1 Year)</option>
                       </select>
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-zinc-400 font-bold mb-1">Member Name *</label>
+                    <input
+                      type="text"
+                      required
+                      value={formModal.name}
+                      onChange={e => setFormModal({ ...formModal, name: e.target.value })}
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-bold text-white outline-none focus:border-lime-400"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-zinc-400 font-bold mb-1">Mobile Number (10 Digits)</label>
+                    <input
+                      type="tel"
+                      maxLength={10}
+                      value={formModal.mobile}
+                      onChange={e => setFormModal({ ...formModal, mobile: e.target.value.replace(/\D/g, "") })}
+                      placeholder="e.g. 9500298799"
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm font-mono font-bold text-white outline-none focus:border-lime-400"
+                    />
+                    {formModal.mobile && formModal.mobile.length !== 10 && (
+                      <p className="text-[11px] text-rose-400 mt-1">Need exact 10 digits ({formModal.mobile.length}/10)</p>
+                    )}
+                    {duplicateMobileOwners.length > 0 && (
+                      <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5 mt-1.5">
+                        Note: Already linked to {duplicateMobileOwners.map(x => `${x.name} (#${x.memberId})`).join(", ")} — allowed for family members.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs text-zinc-400 font-bold mb-1">Renewal / Start Date</label>
+                      <label className="block text-zinc-400 font-bold mb-1">Start / Renewal Date</label>
                       <input
                         type="date"
-                        value={newForm.renewalDate}
-                        onChange={e => setNewForm({ ...newForm, renewalDate: e.target.value })}
-                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-semibold outline-none focus:border-lime-400"
+                        required
+                        value={toInputISO(formModal.renewalDate)}
+                        onChange={e => {
+                          const disp = fromInputISO(e.target.value);
+                          setFormModal({
+                            ...formModal,
+                            renewalDate: disp,
+                            validDate: addPlanMonths(disp, formModal.plan)
+                          });
+                        }}
+                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none focus:border-lime-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-zinc-400 font-bold mb-1">Valid Until Date</label>
+                      <input
+                        type="date"
+                        required
+                        value={toInputISO(formModal.validDate)}
+                        onChange={e => setFormModal({ ...formModal, validDate: fromInputISO(e.target.value) })}
+                        className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none focus:border-lime-400"
                       />
                     </div>
                   </div>
-                  <div className="p-4 rounded-xl bg-zinc-950 border border-lime-400/30 flex items-center justify-between">
-                    <span className="text-xs text-zinc-400">Calculated Valid Date:</span>
-                    <span className="font-black text-lime-400 text-base">
-                      {formatDisplayDate(addCalendarMonths(newForm.renewalDate, newForm.plan))}
-                    </span>
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black text-base transition"
-                  >
-                    Save Member to Database
-                  </button>
-                </form>
-              </section>
-            )}
 
-            {/* TAB 4: MEMBERSHIP RENEWAL */}
-            {activeTab === "renew" && (
-              <section className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 md:p-6 max-w-xl mx-auto space-y-5">
-                <h2 className="text-xl font-black">Membership Renewal</h2>
-                <div>
-                  <label className="block text-xs text-zinc-400 font-bold mb-1">Enter Existing Member ID</label>
-                  <input
-                    type="text"
-                    value={renewSearchId}
-                    onChange={e => handleRenewLookup(e.target.value)}
-                    placeholder="Type Member ID (e.g. 7637)..."
-                    className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 text-lg font-bold outline-none focus:border-lime-400"
-                  />
-                </div>
-
-                {renewTarget ? (
-                  <form onSubmit={handleConfirmRenewal} className="space-y-4">
-                    <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-1">
-                      <p className="font-black text-lg text-white">#{renewTarget.memberId} – {renewTarget.name}</p>
-                      <p className="text-xs text-zinc-400">
-                        Current Status: <strong className={renewTarget.status === "EXPIRED" ? "text-red-400" : "text-lime-400"}>{renewTarget.status}</strong> • Current Expiry: <strong className="text-white">{formatDisplayDate(renewTarget.validDate)}</strong>
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs text-zinc-400 font-bold mb-1">Select New Plan</label>
-                        <select
-                          value={renewPlan}
-                          onChange={e => setRenewPlan(e.target.value)}
-                          className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-bold outline-none focus:border-lime-400"
-                        >
-                          <option value="1M">1M (1 Month)</option>
-                          <option value="3M">3M (3 Months)</option>
-                          <option value="6M">6M (6 Months)</option>
-                          <option value="1Y">1Y (1 Year)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-zinc-400 font-bold mb-1">Renewal Start Date</label>
-                        <input
-                          type="date"
-                          value={renewStartDate}
-                          onChange={e => setRenewStartDate(e.target.value)}
-                          className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-3 font-semibold outline-none focus:border-lime-400"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-zinc-950 border border-lime-400/30 flex items-center justify-between">
-                      <span className="text-xs text-zinc-400">New Expiry Date:</span>
-                      <span className="font-black text-lime-400 text-base">
-                        {formatDisplayDate(addCalendarMonths(renewStartDate, renewPlan))}
-                      </span>
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full py-3.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black text-base"
-                    >
-                      Confirm & Save Renewal
+                  <div className="pt-2 flex gap-2">
+                    <button type="button" onClick={() => setFormModal(null)} className="flex-1 py-2.5 rounded-xl bg-zinc-800 text-zinc-300 font-bold cursor-pointer">
+                      Cancel
                     </button>
-                  </form>
-                ) : (
-                  renewSearchId.trim() !== "" && (
-                    <p className="text-sm text-red-400">Member ID "{renewSearchId}" not found.</p>
-                  )
-                )}
-              </section>
-            )}
-
-            {/* TAB 5: EXCEL IMPORT / EXPORT */}
-            {activeTab === "excel" && (
-              <section className="space-y-5 max-w-xl mx-auto">
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 space-y-4">
-                  <h2 className="text-xl font-black">Excel Import & Backup</h2>
-                  <p className="text-xs text-zinc-400">
-                    Upload `.xlsx` or `.xls` with columns: <strong>Member ID, Member Name, Membership Plan, Renewal Date, Mobile Number</strong>. Expiry dates calculate automatically.
-                  </p>
-
-                  <div>
-                    <label className="block text-xs text-zinc-400 font-bold mb-1">Duplicate Member ID Handling</label>
-                    <select
-                      value={importMode}
-                      onChange={e => setImportMode(e.target.value)}
-                      className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-4 py-2.5 text-sm font-semibold"
-                    >
-                      <option value="update">Update Existing Records & Add New</option>
-                      <option value="skip">Skip Existing IDs & Only Add New</option>
-                    </select>
+                    <button type="submit" disabled={isSaving} className="flex-1 py-2.5 rounded-xl bg-lime-400 hover:bg-lime-300 text-zinc-950 font-black cursor-pointer">
+                      {isSaving ? "Saving..." : "Save to Sheet"}
+                    </button>
                   </div>
-
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".xlsx,.xls"
-                    onChange={handleExcelUpload}
-                    className="hidden"
-                  />
-                  <button
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full py-4 rounded-xl bg-lime-400 text-zinc-950 font-black text-base"
-                  >
-                    📂 Upload Excel File (.xlsx / .xls)
-                  </button>
-
-                  {importReport && (
-                    <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 text-xs space-y-1">
-                      <p className="font-bold text-lime-400">Import Summary:</p>
-                      <p>Total Rows Read: {importReport.total}</p>
-                      <p>New Added: {importReport.added} • Updated: {importReport.updated} • Skipped: {importReport.skipped}</p>
-                      {importReport.errors.length > 0 && (
-                        <p className="text-red-400">{importReport.errors.join(", ")}</p>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-5 flex items-center justify-between">
-                  <div>
-                    <h3 className="font-bold text-base">Download Full Database</h3>
-                    <p className="text-xs text-zinc-400">Export all {members.length} members as Excel</p>
-                  </div>
-                  <button
-                    onClick={() => handleExportExcel()}
-                    className="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 font-bold text-sm text-lime-400"
-                  >
-                    ⬇ Download .xlsx
-                  </button>
-                </div>
-              </section>
-            )}
-          </main>
-
-          {/* Edit Member Modal */}
-          {editMember && (
-            <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-              <form onSubmit={handleSaveEdit} className="bg-zinc-900 border border-zinc-700 rounded-2xl p-5 w-full max-w-md space-y-3">
-                <h3 className="font-black text-lg">Edit Member #{editMember.memberId}</h3>
-                <input
-                  type="text"
-                  required
-                  value={editMember.name}
-                  onChange={e => setEditMember({ ...editMember, name: e.target.value })}
-                  className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                />
-                <input
-                  type="tel"
-                  value={editMember.mobile}
-                  onChange={e => setEditMember({ ...editMember, mobile: e.target.value })}
-                  className="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={editMember.plan}
-                    onChange={e => setEditMember({ ...editMember, plan: e.target.value })}
-                    className="bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                  >
-                    <option value="1M">1M</option>
-                    <option value="3M">3M</option>
-                    <option value="6M">6M</option>
-                    <option value="1Y">1Y</option>
-                  </select>
-                  <input
-                    type="date"
-                    value={editMember.renewalDate}
-                    onChange={e => setEditMember({ ...editMember, renewalDate: e.target.value })}
-                    className="bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2.5 text-sm"
-                  />
-                </div>
-                <div className="flex justify-end gap-2 pt-2">
-                  <button type="button" onClick={() => setEditMember(null)} className="px-4 py-2 rounded-xl bg-zinc-800 text-xs font-bold">Cancel</button>
-                  <button type="submit" className="px-4 py-2 rounded-xl bg-lime-400 text-zinc-950 text-xs font-black">Save Changes</button>
-                </div>
-              </form>
-            </div>
-          )}
-
-          {/* Member Renewal History Modal */}
-          {selectedMemberProfile && (
-            <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-              <div className="bg-zinc-900 border border-zinc-700 rounded-2xl p-5 w-full max-w-md space-y-3">
-                <div className="flex justify-between items-center">
-                  <h3 className="font-black text-lg">#{selectedMemberProfile.memberId} – {selectedMemberProfile.name}</h3>
-                  <button onClick={() => setSelectedMemberProfile(null)} className="text-zinc-400">✕</button>
-                </div>
-                <p className="text-xs text-zinc-400">Renewal History:</p>
-                <div className="space-y-2 max-h-60 overflow-y-auto">
-                  {renewals.filter(r => r.memberId === selectedMemberProfile.memberId).map((r, i) => (
-                    <div key={i} className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 text-xs">
-                      <p className="font-bold text-lime-400">Plan: {r.plan}</p>
-                      <p className="text-zinc-300">{formatDisplayDate(r.startDate)} → {formatDisplayDate(r.expiryDate)}</p>
-                    </div>
-                  ))}
-                  {renewals.filter(r => r.memberId === selectedMemberProfile.memberId).length === 0 && (
-                    <p className="text-xs text-zinc-500">Current active plan: {selectedMemberProfile.plan} ({formatDisplayDate(selectedMemberProfile.renewalDate)} → {formatDisplayDate(selectedMemberProfile.validDate)})</p>
-                  )}
-                </div>
+                </form>
               </div>
             </div>
           )}
 
-          {/* Bottom Mobile Navigation */}
-          <nav className="md:hidden fixed bottom-0 inset-x-0 bg-zinc-900/95 backdrop-blur border-t border-zinc-800 flex justify-around py-2 z-40">
-            {navItems.map(item => (
-              <button
-                key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center px-2 py-1 rounded-xl text-[11px] font-bold ${
-                  activeTab === item.id ? "text-lime-400" : "text-zinc-400"
-                }`}
-              >
-                <span className="text-lg mb-0.5">{item.icon}</span>
-                <span>{item.label}</span>
-              </button>
-            ))}
-          </nav>
+          {/* ================================================================= */}
+          {/* MODAL: BILINGUAL WHATSAPP REMINDER / RECEIPT + CALL               */}
+          {/* ================================================================= */}
+          {msgModal && (() => {
+            const msgText = buildGymMessage(msgModal, msgLang);
+            const hasValidPhone = msgModal.mobile && msgModal.mobile.length === 10;
+            const waUrl = hasValidPhone
+              ? `https://api.whatsapp.com/send?phone=91${msgModal.mobile}&text=${encodeURIComponent(msgText)}`
+              : "#";
+
+            return (
+              <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+                <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl p-5 shadow-2xl space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-[11px] font-black uppercase tracking-wider text-lime-400">RE GYM • WhatsApp & Call</span>
+                      <h3 className="text-base font-black text-white">{msgModal.name} (#{msgModal.memberId})</h3>
+                    </div>
+                    <button onClick={() => setMsgModal(null)} className="text-zinc-400 hover:text-white text-lg font-bold cursor-pointer">✕</button>
+                  </div>
+
+                  {/* English / Tamil Switch */}
+                  <div className="flex items-center justify-between bg-zinc-950 p-1 rounded-xl border border-zinc-800">
+                    <button
+                      onClick={() => setMsgLang("en")}
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-black transition cursor-pointer ${
+                        msgLang === "en" ? "bg-lime-400 text-zinc-950" : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      English
+                    </button>
+                    <button
+                      onClick={() => setMsgLang("ta")}
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-black transition cursor-pointer ${
+                        msgLang === "ta" ? "bg-lime-400 text-zinc-950" : "text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      தமிழ் (Tamil)
+                    </button>
+                  </div>
+
+                  {/* Message Preview Box */}
+                  <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto">
+                    {msgText}
+                  </div>
+
+                  {!hasValidPhone && (
+                    <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+                      No 10-digit mobile number saved for this member. You can still use <strong>Copy Message</strong> below, or click Edit to add their number.
+                    </div>
+                  )}
+
+                  {/* Action Buttons */}
+                  <div className="flex flex-wrap gap-2">
+                    {hasValidPhone ? (
+                      <a
+                        href={waUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => markAsReminded(msgModal.memberId)}
+                        className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-black py-2.5 px-3 rounded-xl text-xs text-center transition"
+                      >
+                        📲 Send on WhatsApp
+                      </a>
+                    ) : (
+                      <button disabled className="flex-1 bg-zinc-800 text-zinc-500 font-bold py-2.5 px-3 rounded-xl text-xs cursor-not-allowed">
+                        📲 No Mobile Number
+                      </button>
+                    )}
+
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(msgText);
+                        setCopiedFlag(true);
+                        markAsReminded(msgModal.memberId);
+                        showToast("Message copied to clipboard!");
+                      }}
+                      className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-white font-bold py-2.5 px-3 rounded-xl text-xs cursor-pointer"
+                    >
+                      {copiedFlag ? "✓ Copied!" : "📋 Copy Message"}
+                    </button>
+
+                    {hasValidPhone && (
+                      <a
+                        href={`tel:+91${msgModal.mobile}`}
+                        className="bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-300 font-bold py-2.5 px-3 rounded-xl text-xs"
+                      >
+                        📞 Call
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       );
     }
 
-    const root = ReactDOM.createRoot(document.getElementById("root"));
-    root.render(<App />);
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
   </script>
 </body>
 </html>
